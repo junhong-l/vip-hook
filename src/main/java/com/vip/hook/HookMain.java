@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
@@ -14,6 +16,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -21,6 +24,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -159,6 +163,25 @@ public class HookMain implements IXposedHookLoadPackage {
 
     /** 主界面。 */
     private static final String CLS_MAIN_ACTIVITY = "com.coolapk.market.view.main.MainActivity";
+
+    /**
+     * 内嵌开屏：MainActivity 的 {@code main_splash_ad} 容器里承载的开屏 Fragment（16.6+）。
+     *
+     * <p>它才是 16.7.x「看不见但一滑就跳广告页」的来源：只把容器设 GONE 并不会结束
+     * Fragment 的生命周期，SDK 的滑动手势仍然挂着，上滑就会打开落地页。
+     */
+    private static final String CLS_SPLASH_AD_FRAGMENT =
+            "com.coolapk.market.view.splash.SplashAdFragment";
+
+    /** androidx Fragment 基类，用来确认运行时加载到的确实是 Fragment。 */
+    private static final String CLS_ANDROIDX_FRAGMENT = "androidx.fragment.app.Fragment";
+
+    /** 宿主自己的开屏关闭通道：FragmentManager.setFragmentResult("SplashAd", {FINISH_REASON: ...})。 */
+    private static final String FRAGMENT_RESULT_KEY = "SplashAd";
+    private static final String FRAGMENT_RESULT_EXTRA = "FINISH_REASON";
+
+    /** 倒计时自然结束时的原生关闭原因，宿主两个监听方都只读取它做日志后 finish/清理。 */
+    private static final String FRAGMENT_RESULT_REASON = "sdk_should_go_main";
 
     /** androidx 列表适配器基类，用来在绑定前复位 item 可见性。 */
     private static final String CLS_RV_ADAPTER = "androidx.recyclerview.widget.RecyclerView$Adapter";
@@ -437,10 +460,17 @@ public class HookMain implements IXposedHookLoadPackage {
     /**
      * 开屏 / 插屏广告页拦截。
      *
-     * <p>酷安有两套开屏：一套是独立 Activity（{@code SplashAdActivity}，Launcher 仍然是
-     * {@code MainActivity}），另一套是直接挂在 MainActivity 布局里的全屏容器
-     * {@code com.coolapk.market:id/main_splash_ad}——后者才是不定时出现的那种。
-     * 所以这里两头都处理：广告 Activity 直接 finish，广告容器按资源 id 强制 GONE。
+     * <p>酷安有两套开屏：
+     * <ul>
+     *   <li>独立 Activity（{@code SplashAdActivity}，Launcher 仍是 {@code MainActivity}）；</li>
+     *   <li>直接挂在 MainActivity 布局里的全屏容器 {@code com.coolapk.market:id/main_splash_ad}，
+     *       16.6+ 实际承载它的是 {@code SplashAdFragment}。</li>
+     * </ul>
+     *
+     * <p>只把容器设 GONE 会把 Fragment 留在「已添加」状态：画面没了，但 SDK 的滑动手势
+     * 仍然有效，上滑就打开广告落地页。所以这里分三层处理：广告 Activity 在 onCreate
+     * 前 finish 并禁用窗口触摸、onResume 再兜一次、内嵌开屏走宿主自己的关闭通道
+     * （见 {@link #hookSplashFragment}）。
      */
     private static boolean hookAdActivities() {
         try {
@@ -459,6 +489,8 @@ public class HookMain implements IXposedHookLoadPackage {
                             sSplashIdResolved = true;
                         }
                         if (sSplashAdId != 0) {
+                            // 视觉兜底：真正结束开屏的是 FragmentResult，这里只保证在
+                            // 关闭信号送达前用户看不到广告内容。
                             hideViewLater(activity, sSplashAdId, 0);
                             hideViewLater(activity, sSplashAdId, 400);
                             hideViewLater(activity, sSplashAdId, 1500);
@@ -474,27 +506,19 @@ public class HookMain implements IXposedHookLoadPackage {
                         return;
                     }
                     Activity activity = (Activity) param.thisObject;
-                    String name = activity.getClass().getName();
-                    if (!CLS_SPLASH_AD_ACTIVITY.equals(name)
-                            && !CLS_INTERSTITIAL_AD_ACTIVITY.equals(name)) {
-                        return;
+                    if (isAdActivity(activity)) {
+                        killAdActivity(activity, true);
                     }
-                    try {
-                        boolean splash = CLS_SPLASH_AD_ACTIVITY.equals(name);
-                        if (splash) {
-                            // 开屏页可能把主界面自己 finish 掉，兜底把 MainActivity 拉起来
-                            Intent back = new Intent(Intent.ACTION_MAIN);
-                            back.setClassName(activity, CLS_MAIN_ACTIVITY);
-                            back.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
-                                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                            activity.startActivity(back);
-                        }
-                        // 插屏只 finish：它下面压着用户正在看的页面，跳主页会把人踢走
-                        activity.finish();
-                        plog(TAG + "已跳过广告页: " + name);
-                    } catch (Throwable t) {
-                        plog(TAG + "跳过广告页失败 " + name + ": " + t);
+                }
+            });
+            // 部分版本在 onCreate 里 finish 只是向 system_server 发请求，窗口仍会走到
+            // onResume 并上屏；这里再兜一次，保证即使窗口活着也收不到滑动手势。
+            XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject instanceof Activity
+                            && isAdActivity((Activity) param.thisObject)) {
+                        killAdActivity((Activity) param.thisObject, false);
                     }
                 }
             });
@@ -523,6 +547,179 @@ public class HookMain implements IXposedHookLoadPackage {
             plog(TAG + "广告页 hook 失败: " + t);
             return false;
         }
+    }
+
+    /** 是否开屏/插屏广告页；用包名前缀覆盖后续版本新增的开屏 Activity。 */
+    private static boolean isAdActivity(Activity activity) {
+        String name = activity.getClass().getName();
+        return CLS_SPLASH_AD_ACTIVITY.equals(name)
+                || CLS_INTERSTITIAL_AD_ACTIVITY.equals(name)
+                || name.startsWith("com.coolapk.market.view.splash.");
+    }
+
+    /**
+     * 结束广告 Activity：先让窗口不可触摸，再 finish()。
+     *
+     * <p>只有它自己是任务根（被当作冷启动入口）时才补拉 MainActivity；从后台返回时
+     * 它不是任务根，只 finish，用户会回到原来的页面。
+     */
+    private static void killAdActivity(Activity activity, boolean fromOnCreate) {
+        String name = activity.getClass().getName();
+        try {
+            activity.getWindow().addFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+        } catch (Throwable ignored) {
+            // 窗口还没 attach 时忽略
+        }
+        if (fromOnCreate && CLS_SPLASH_AD_ACTIVITY.equals(name)) {
+            try {
+                if (activity.isTaskRoot()) {
+                    Intent back = new Intent(Intent.ACTION_MAIN);
+                    back.setClassName(activity, CLS_MAIN_ACTIVITY);
+                    back.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                            | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    activity.startActivity(back);
+                }
+            } catch (Throwable t) {
+                plog(TAG + "拉起主界面失败: " + t);
+            }
+        }
+        try {
+            if (!activity.isFinishing()) {
+                activity.finish();
+            }
+            activity.overridePendingTransition(0, 0);
+        } catch (Throwable t) {
+            plog(TAG + "结束广告页失败 " + name + ": " + t);
+            return;
+        }
+        if (fromOnCreate) {
+            plog(TAG + "已跳过广告页: " + name);
+        }
+    }
+
+    /* -------- 内嵌开屏 SplashAdFragment -------- */
+
+    private static final Set<String> HOOKED_SPLASH_FRAGMENTS = new HashSet<>();
+
+    /** 同一个 Fragment 实例只发一次关闭信号（弱引用，随 Fragment 回收）。 */
+    private static final Set<Object> DISMISSED_SPLASH_FRAGMENTS =
+            Collections.newSetFromMap(new WeakHashMap<Object, Boolean>());
+
+    private static volatile Handler sMainHandler;
+
+    private static Handler mainHandler() {
+        Handler handler = sMainHandler;
+        if (handler == null) {
+            synchronized (HookMain.class) {
+                if (sMainHandler == null) {
+                    sMainHandler = new Handler(Looper.getMainLooper());
+                }
+                handler = sMainHandler;
+            }
+        }
+        return handler;
+    }
+
+    /**
+     * 给内嵌开屏 Fragment 挂生命周期钩子。
+     *
+     * <p>不靠隐藏视图，而是在 Fragment 真正进入视图生命周期后，用宿主自己的
+     * FragmentResult 通道通知宿主结束开屏：
+     * {@code setFragmentResult("SplashAd", {FINISH_REASON: "sdk_should_go_main"})}。
+     * MainActivity / SplashAdActivity 收到后会按正常流程移除 Fragment 并继续主界面，
+     * SDK 挂在 Fragment 上的滑动手势也随之消失，不会再出现「画面没了但一滑跳广告页」。
+     */
+    private static boolean hookSplashFragment(Class<?> clazz) {
+        final Class<?> fragmentClass = clazz;
+        synchronized (HOOKED_SPLASH_FRAGMENTS) {
+            if (!HOOKED_SPLASH_FRAGMENTS.add(fragmentClass.getName())) {
+                return true;
+            }
+        }
+        // 确认它是 androidx Fragment，避免同名类误伤
+        try {
+            Class<?> base = Class.forName(CLS_ANDROIDX_FRAGMENT, false,
+                    fragmentClass.getClassLoader());
+            if (!base.isAssignableFrom(fragmentClass)) {
+                plog(TAG + "开屏 Fragment 跳过：不是 androidx Fragment");
+                return false;
+            }
+        } catch (Throwable ignored) {
+            // 拿不到基类时继续按方法签名尝试
+        }
+
+        Method lifecycle = null;
+        String lifecycleName = null;
+        try {
+            lifecycle = fragmentClass.getDeclaredMethod("onViewCreated", View.class, Bundle.class);
+            lifecycleName = "onViewCreated";
+        } catch (Throwable ignored) {
+            // 没有覆写时退到 onResume
+        }
+        if (lifecycle == null) {
+            try {
+                lifecycle = fragmentClass.getDeclaredMethod("onResume");
+                lifecycleName = "onResume";
+            } catch (Throwable ignored) {
+                // 两个入口都没有，放弃
+            }
+        }
+        if (lifecycle == null) {
+            plog(TAG + "开屏 Fragment 没有可用的生命周期方法，跳过");
+            return false;
+        }
+        try {
+            XposedBridge.hookMethod(lifecycle, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Object fragment = param.thisObject;
+                    if (fragment == null || fragment.getClass() != fragmentClass) {
+                        return;
+                    }
+                    dismissSplashFragment(fragment);
+                }
+            });
+            plog(TAG + "内嵌开屏已接管: " + fragmentClass.getName() + "#" + lifecycleName);
+            return true;
+        } catch (Throwable t) {
+            plog(TAG + "内嵌开屏 hook 失败: " + t);
+            return false;
+        }
+    }
+
+    /** 在 Fragment 生命周期跑完之后，用宿主原生通道发一次关闭信号。 */
+    private static void dismissSplashFragment(final Object fragment) {
+        synchronized (DISMISSED_SPLASH_FRAGMENTS) {
+            if (!DISMISSED_SPLASH_FRAGMENTS.add(fragment)) {
+                return;
+            }
+        }
+        mainHandler().post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Object added = fragment.getClass().getMethod("isAdded").invoke(fragment);
+                    if (!Boolean.TRUE.equals(added)) {
+                        plog(TAG + "开屏 Fragment 已不在宿主中，无需关闭");
+                        return;
+                    }
+                    Object fm = fragment.getClass()
+                            .getMethod("getParentFragmentManager").invoke(fragment);
+                    if (fm == null) {
+                        return;
+                    }
+                    Bundle result = new Bundle();
+                    result.putString(FRAGMENT_RESULT_EXTRA, FRAGMENT_RESULT_REASON);
+                    fm.getClass().getMethod("setFragmentResult", String.class, Bundle.class)
+                            .invoke(fm, FRAGMENT_RESULT_KEY, result);
+                    plog(TAG + "已发送开屏关闭信号（宿主原生通道）");
+                } catch (Throwable t) {
+                    plog(TAG + "开屏关闭信号发送失败: " + t);
+                }
+            }
+        });
     }
 
     private static void hideViewLater(final Activity activity, final int id, final long delayMs) {
@@ -831,6 +1028,13 @@ public class HookMain implements IXposedHookLoadPackage {
                                 return;
                             }
                             String name = (String) arg;
+                            if (CLS_SPLASH_AD_FRAGMENT.equals(name)) {
+                                Object result = param.getResult();
+                                if (result instanceof Class) {
+                                    hookSplashFragment((Class<?>) result);
+                                }
+                                return;
+                            }
                             if (CLS_RV_ADAPTER.equals(name)) {
                                 Object result = param.getResult();
                                 if (result instanceof Class) {

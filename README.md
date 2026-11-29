@@ -1,12 +1,12 @@
 # viphook
 
-一个约 16 KB 的 Xposed 模块，让**番茄小说**与**红果短剧**在本地表现为「已开通 VIP、全场景无广告、付费内容可读」。它不修改、不重打包、不重签名目标 App，只在运行时把 App 自己的会员/广告判断方法替换成固定返回值。
+一个约 25 KB 的 Xposed 模块，让**番茄小说**与**红果短剧**在本地表现为「已开通 VIP、全场景无广告、付费内容可读」。它不修改、不重打包、不重签名目标 App，只在运行时把 App 自己的会员/广告判断方法替换成固定返回值。
 
 | 项 | 值 |
 |---|---|
 | 包名 | `com.vip.hook`（模块自身） |
 | 作用目标 | `com.dragon.read`（番茄小说）、`com.phoenix.read`（红果短剧） |
-| 产物 | `viphook.apk`，md5 `0b90132130b94295c204b3baafe1aab7` |
+| 产物 | `viphook.apk`，md5 `6a92a86cfe05d137a2ec00c95b0bc063` |
 | 运行环境 | 已 Root + LSPosed / EdXposed，Xposed API ≥ 54 |
 
 ## 项目做什么
@@ -130,13 +130,13 @@ XposedBridge.log("[viphook] " + pkg + " 已加载，生效 hook 数=" + n);
 2. 把 stub 单独打成 `build/stubs.jar`，仅供 `d8` 解析符号；
 3. `d8 --min-api 21 --lib build/stubs.jar` 只汇编 `com/vip/hook/*.class`，stub 不进 dex；
 4. `aapt2 link` 生成二进制 manifest，`zip` 追加 `classes.dex` 与 `assets/xposed_init`；
-5. `zipalign` 对齐，`apksigner` 签名。首次运行会生成 `viphook.keystore`（口令 `viphook`），之后复用同一把 key。
+5. `zipalign` 对齐，`apksigner` 签名。本机存在 `/root/keys/apk-sign.env` 时优先用统一发布密钥 `release.jks`；否则首次运行生成 `viphook.keystore`（口令 `viphook`）。换 key 后无法覆盖安装旧模块，需要先卸载。
 
 校验产物：
 
 ```bash
-md5sum viphook.apk                          # 0b90132130b94295c204b3baafe1aab7
-unzip -p viphook.apk classes.dex | md5sum   # bb15e4c3ab49b5ba0fc1b6fcd54dda47
+md5sum viphook.apk                          # 6a92a86cfe05d137a2ec00c95b0bc063
+unzip -p viphook.apk classes.dex | md5sum   # b2828afe13ca42fa6bce3bf674f9364e
 unzip -l viphook.apk                        # manifest + resources.arsc + classes.dex + assets + 签名
 ```
 
@@ -146,7 +146,7 @@ unzip -l viphook.apk                        # manifest + resources.arsc + classe
 
 1. 设备已 Root 并安装 LSPosed。
 2. `adb install viphook.apk`。
-3. LSPosed 中启用模块，作用域将**番茄小说与红果短剧都勾上**（模块自己按包名分流）。
+3. LSPosed 中启用模块，作用域把**番茄小说、红果短剧、酷安都勾上**（模块自己按包名分流）。
 4. 强制停止目标 App 再打开（模块在进程启动时加载，热重启无效）。
 5. 看 LSPosed 日志，应出现：
 
@@ -199,8 +199,9 @@ tab 的移除点选在配置落库那一层；但 `<clinit>` 里还写死了一�
 
 | 目标 | 实现 |
 |---|---|
-| 开屏广告（独立页） | 挂 `Activity.onCreate` before，类名是 `com.coolapk.market.view.splash.SplashAdActivity` 时 `finish()` 并拉回 `MainActivity` |
-| 开屏广告（MainActivity 内） | 酷安还有一套开屏是直接挂在 `MainActivity` 布局里的全屏容器 `com.coolapk.market:id/main_splash_ad`——不出现时是空的，出现时不定期。按资源 id 解析后强制 `GONE`，并挂 `View.setVisibility` 盯住它被重新置为可见 |
+| 开屏广告（独立页） | 挂 `Activity.onCreate` before，类名匹配 `view.splash.` 前缀时给窗口加 `FLAG_NOT_TOUCHABLE` 并 `finish()`；只有它是任务根时才补拉 `MainActivity`，从后台返回时保留原页面 |
+| 开屏广告（内嵌 Fragment） | 16.6+ 的开屏实际是 `SplashAdFragment`，挂在 `main_splash_ad` 容器里。只把容器设 `GONE` 会把 Fragment 留在「已添加」状态——画面没了，但开屏的滑动/摇一摇手势还活着，一滑就打开落地页。现在改为在 `onViewCreated` 之后用宿主自己的关闭通道 `setFragmentResult("SplashAd", {FINISH_REASON: "sdk_should_go_main"})` 结束开屏，宿主会正常移除 Fragment 并继续主界面 |
+| 开屏 Activity 兜底 | 挂 `Activity.onResume`，广告页即使 onCreate 里的 `finish()` 没拦住窗口上屏，也会被再次结束并保持不可触摸 |
 | 插屏广告 | 命中 `com.coolapk.market.view.ad.interstitial.InterstitialAdActivity`，只 `finish()`，保留它下面的页面 |
 | 原生广告卡片（穿山甲 / TopOn） | 挂 `TextView.setText(CharSequence, BufferType)` 按角标文案兜底；同时给 `com.coolapk.market.view.ad.*` 下所有 View 的构造函数挂钩，容器一创建就隐藏所在列表 item |
 | 推广卡片（「酷安专属优惠 / 去看看」） | 这类卡片没有任何「广告」字样，唯一稳定特征是按 `com.coolapk.market:id/action_view`（按资源 id 名匹配）出现的 CTA 文案，命中后隐藏所在 item |
@@ -213,6 +214,12 @@ tab 的移除点选在配置落库那一层；但 `<clinit>` 里还写死了一�
 - 列表预取时 item 根视图还没挂到 RecyclerView 上，父链是断的，向上找 RecyclerView 会失败；
 - 折叠只改 `visibility`，不改 `LayoutParams.height`：height 会跟着复用的 holder 流转，
   导致普通卡片变成空白行。
+
+开屏这块的关键坑是「隐藏不等于结束」：16.7.x 的开屏由 `SplashAdFragment` + `splash_v9` /
+`splash_view_coolapk` 组成，滑动/摇一摇跳落地页的手势挂在开屏自己的视图或宿主窗口上。
+只对 `main_splash_ad` 调 `setVisibility(GONE)` 只是把画面藏了，Fragment 没有走宿主的
+结束流程，手势监听还在，于是出现「看着是主界面，一滑却进了广告页」。正确做法是复用宿主
+自己的 FragmentResult 关闭通道，让 MainActivity 按正常流程移除开屏。
 
 运行时侦察仍然保留（`LOG_ENABLED=true` 构建）：挂 `ClassLoader.loadClass` 记录加载到的广告相关类，
 用于后续把信息流广告也换成数据层过滤。
