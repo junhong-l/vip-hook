@@ -1,12 +1,12 @@
 # viphook
 
-一个约 30 KB 的 Xposed 模块：让**番茄小说**与**红果短剧**在本地表现为「已开通 VIP、全场景无广告、付费内容可读」，并给**酷安**、**皮皮虾**做广告净化与界面精简。它不修改、不重打包、不重签名目标 App，只在运行时改写 App 自己的判断方法或数据列表。
+一个约 30 KB 的 Xposed 模块：让**番茄小说**与**红果短剧**在本地表现为「已开通 VIP、全场景无广告、付费内容可读」，并给**酷安**做广告净化与界面精简。它不修改、不重打包、不重签名目标 App，只在运行时改写 App 自己的判断方法或数据列表。
 
 | 项 | 值 |
 |---|---|
 | 包名 | `com.vip.hook`（模块自身） |
-| 作用目标 | `com.dragon.read`（番茄小说）、`com.phoenix.read`（红果短剧）、`com.coolapk.market`（酷安）、`com.sup.android.superb`（皮皮虾） |
-| 产物 | `viphook.apk`，md5 `4627963372e98951a405fa8b0bd01dd9` |
+| 作用目标 | `com.dragon.read`（番茄小说）、`com.phoenix.read`（红果短剧）、`com.coolapk.market`（酷安） |
+| 产物 | `viphook.apk`，md5 `7f7aece688f4e91011f247de362f672c` |
 | 运行环境 | 已 Root + LSPosed / EdXposed，Xposed API ≥ 54 |
 
 ## 项目做什么
@@ -136,7 +136,7 @@ XposedBridge.log("[viphook] " + pkg + " 已加载，生效 hook 数=" + n);
 
 ```bash
 md5sum viphook.apk                          # f8006f04f18062615f645de89e12ef2e
-unzip -p viphook.apk classes.dex | md5sum   # b32aac5bb61497fb3b6d792c1f6d067f
+unzip -p viphook.apk classes.dex | md5sum   # bebbaede5565825580dd8d46009a64cf
 unzip -l viphook.apk                        # manifest + resources.arsc + classes.dex + assets + 签名
 ```
 
@@ -146,7 +146,7 @@ unzip -l viphook.apk                        # manifest + resources.arsc + classe
 
 1. 设备已 Root 并安装 LSPosed。
 2. `adb install viphook.apk`。
-3. LSPosed 中启用模块，作用域把**番茄小说、红果短剧、酷安、皮皮虾都勾上**（模块自己按包名分流）。
+3. LSPosed 中启用模块，作用域把**番茄小说、红果短剧、酷安都勾上**（模块自己按包名分流）。
 4. 强制停止目标 App 再打开（模块在进程启动时加载，热重启无效）。
 5. 看 LSPosed 日志，应出现：
 
@@ -225,19 +225,6 @@ tab 的移除点选在配置落库那一层；但 `<clinit>` 里还写死了一�
 用于后续把信息流广告也换成数据层过滤。
 
 要彻底定位信息流广告的数据来源，需要在已 root 的设备上 dump 解密后的 dex（如 frida-dexdump）后再分析。
-
-## 皮皮虾：广告 / 福利 tab / 红包挂件
-
-皮皮虾 6.6.5（`com.sup.android.superb`）没有加固，类名完整，按普通类直接 hook：
-
-| 目标 | 实现 |
-|---|---|
-| 信息流广告 | 广告作为 `AdFeedCell` 混在 `FeedResponse.data`（`List<AbsFeedCell>`）里下发。hook `FeedResponse.getData()`，在返回前把 `com.sup.android.mi.feed.repo.bean.ad.*` 的 cell 从列表移除，后续 docker 不会创建广告卡片，也不会留下空白位 |
-| 底部「福利」tab | 保留 tab，只把内容换成空白页。`MainBottomBarController.b()` 构造 entry 后交给 `com.sup.android.base.main.bottom.b.a(FragmentActivity, List)` 建 tab，before-hook 按 tag=`task` 或标题=`福利` 找到该 entry，复制一个 tag / 标题 / 图标相同、但 fragment 换成 `androidx.fragment.app.Fragment` 的新 entry 替换原位。频道更新时 `a(Context, int, TabEntry, OnClickListener)` 也同样替换，所以「福利」tab 一直在，点进去是一个没有任何内容的空白页 |
-| 右上角「看视频赚现金」红包挂件 | 首页、详情页、帖子内用的是不同具体类：`LuckyCounterPendantView`（raw `...counter.pendant.b`）、`LuckyDogPendantView`（raw `...task.pendant.d`）、`LuckyPendantView`（raw `...newTimer.pendant.k`）、`LuckyCommonPendantView`（raw `...tasktimer.view.b`）。逐个 hook 它们的构造函数，创建后设 `GONE`，并 hook `View.setVisibility` 防止宿主的 `showPendant()` 再置为可见。基类在插件 ClassLoader 下可能被重复加载，按基类挂实测不生效，所以用具体类 |
-| 开屏广告 | `com.sup.android.superb.m_ad.view.SplashAdActivity` 在 `onCreate` 前 finish，并给窗口加 `FLAG_NOT_TOUCHABLE`；MainActivity 在它下面，不会白屏 |
-
-> 广告 cell 是在数据层过滤的，不是把广告 View 藏起来：列表里没有这个 item，也就不会出现「广告没了但留一屏空白」的情况。
 
 ## 限制与风险
 
