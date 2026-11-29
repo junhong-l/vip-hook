@@ -699,6 +699,7 @@ public class HookMain implements IXposedHookLoadPackage {
         mainHandler().post(new Runnable() {
             @Override
             public void run() {
+                boolean sent = false;
                 try {
                     Object added = fragment.getClass().getMethod("isAdded").invoke(fragment);
                     if (!Boolean.TRUE.equals(added)) {
@@ -714,12 +715,48 @@ public class HookMain implements IXposedHookLoadPackage {
                     result.putString(FRAGMENT_RESULT_EXTRA, FRAGMENT_RESULT_REASON);
                     fm.getClass().getMethod("setFragmentResult", String.class, Bundle.class)
                             .invoke(fm, FRAGMENT_RESULT_KEY, result);
+                    sent = true;
                     plog(TAG + "已发送开屏关闭信号（宿主原生通道）");
                 } catch (Throwable t) {
                     plog(TAG + "开屏关闭信号发送失败: " + t);
                 }
+                if (!sent) {
+                    removeSplashFragment(fragment);
+                    return;
+                }
+                // 宿主正常会立刻移除 Fragment；1.5 秒后还在，说明关闭信号没被消费，
+                // 这里直接移除，避免开屏的滑动/摇一摇手势继续吃触摸。
+                mainHandler().postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            Object added = fragment.getClass().getMethod("isAdded").invoke(fragment);
+                            if (Boolean.TRUE.equals(added)) {
+                                removeSplashFragment(fragment);
+                            }
+                        } catch (Throwable ignored) {
+                            // Fragment 已回收或不可读，无需处理
+                        }
+                    }
+                }, 1500);
             }
         });
+    }
+
+    /** 兜底：直接移除开屏 Fragment（只在宿主没有响应 FragmentResult 时调用）。 */
+    private static void removeSplashFragment(Object fragment) {
+        try {
+            Object fm = fragment.getClass()
+                    .getMethod("getParentFragmentManager").invoke(fragment);
+            Class<?> base = Class.forName(CLS_ANDROIDX_FRAGMENT, false,
+                    fragment.getClass().getClassLoader());
+            Object transaction = fm.getClass().getMethod("beginTransaction").invoke(fm);
+            transaction.getClass().getMethod("remove", base).invoke(transaction, fragment);
+            transaction.getClass().getMethod("commitAllowingStateLoss").invoke(transaction);
+            plog(TAG + "宿主未响应关闭信号，已直接移除开屏 Fragment");
+        } catch (Throwable t) {
+            plog(TAG + "直接移除开屏 Fragment 失败: " + t);
+        }
     }
 
     private static void hideViewLater(final Activity activity, final int id, final long delayMs) {

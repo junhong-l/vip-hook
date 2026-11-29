@@ -6,7 +6,7 @@
 |---|---|
 | 包名 | `com.vip.hook`（模块自身） |
 | 作用目标 | `com.dragon.read`（番茄小说）、`com.phoenix.read`（红果短剧） |
-| 产物 | `viphook.apk`，md5 `6a92a86cfe05d137a2ec00c95b0bc063` |
+| 产物 | `viphook.apk`，md5 `c2b4280ef5f2bf5727e6ffe62522d2b5` |
 | 运行环境 | 已 Root + LSPosed / EdXposed，Xposed API ≥ 54 |
 
 ## 项目做什么
@@ -135,8 +135,8 @@ XposedBridge.log("[viphook] " + pkg + " 已加载，生效 hook 数=" + n);
 校验产物：
 
 ```bash
-md5sum viphook.apk                          # 6a92a86cfe05d137a2ec00c95b0bc063
-unzip -p viphook.apk classes.dex | md5sum   # b2828afe13ca42fa6bce3bf674f9364e
+md5sum viphook.apk                          # c2b4280ef5f2bf5727e6ffe62522d2b5
+unzip -p viphook.apk classes.dex | md5sum   # bebbaede5565825580dd8d46009a64cf
 unzip -l viphook.apk                        # manifest + resources.arsc + classes.dex + assets + 签名
 ```
 
@@ -200,7 +200,7 @@ tab 的移除点选在配置落库那一层；但 `<clinit>` 里还写死了一�
 | 目标 | 实现 |
 |---|---|
 | 开屏广告（独立页） | 挂 `Activity.onCreate` before，类名匹配 `view.splash.` 前缀时给窗口加 `FLAG_NOT_TOUCHABLE` 并 `finish()`；只有它是任务根时才补拉 `MainActivity`，从后台返回时保留原页面 |
-| 开屏广告（内嵌 Fragment） | 16.6+ 的开屏实际是 `SplashAdFragment`，挂在 `main_splash_ad` 容器里。只把容器设 `GONE` 会把 Fragment 留在「已添加」状态——画面没了，但开屏的滑动/摇一摇手势还活着，一滑就打开落地页。现在改为在 `onViewCreated` 之后用宿主自己的关闭通道 `setFragmentResult("SplashAd", {FINISH_REASON: "sdk_should_go_main"})` 结束开屏，宿主会正常移除 Fragment 并继续主界面 |
+| 开屏广告（内嵌 Fragment） | 16.6+ 的开屏实际是 `SplashAdFragment`，挂在 `main_splash_ad` 容器里。只把容器设 `GONE` 会把 Fragment 留在「已添加」状态——画面没了，但开屏的滑动/摇一摇手势还活着，一滑就打开落地页。现在改为在 `onViewCreated` 之后用宿主自己的关闭通道 `setFragmentResult("SplashAd", {FINISH_REASON: "sdk_should_go_main"})` 结束开屏，宿主会正常移除 Fragment 并继续主界面；1.5 秒后 Fragment 仍在则直接 `remove()` 兜底 |
 | 开屏 Activity 兜底 | 挂 `Activity.onResume`，广告页即使 onCreate 里的 `finish()` 没拦住窗口上屏，也会被再次结束并保持不可触摸 |
 | 插屏广告 | 命中 `com.coolapk.market.view.ad.interstitial.InterstitialAdActivity`，只 `finish()`，保留它下面的页面 |
 | 原生广告卡片（穿山甲 / TopOn） | 挂 `TextView.setText(CharSequence, BufferType)` 按角标文案兜底；同时给 `com.coolapk.market.view.ad.*` 下所有 View 的构造函数挂钩，容器一创建就隐藏所在列表 item |

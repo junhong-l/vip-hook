@@ -14,6 +14,12 @@ if [ -f /root/keys/apk-sign.env ]; then
   . /root/keys/apk-sign.env
 fi
 
+# apk-sign.env 只导出 JAVA_HOME；javac/keytool 不一定在 PATH 里，这里补上
+if [ -n "${JAVA_HOME:-}" ] && [ -d "$JAVA_HOME/bin" ]; then
+  PATH="$JAVA_HOME/bin:$PATH"
+  export PATH
+fi
+
 BT="${BT:-/opt/android-sdk/build-tools/36.0.0}"
 AJ="${AJ:-/opt/android-sdk/platforms/android-34/android.jar}"
 OUT="${1:-viphook.apk}"
@@ -22,7 +28,7 @@ KS_PASS="${KS_PASS:-viphook}"
 KS_KEY_PASS="${KS_KEY_PASS:-$KS_PASS}"
 KS_ALIAS="${KS_ALIAS:-${ALIAS:-viphook}}"
 LOG_ENABLED="${LOG_ENABLED:-false}"
-VERSION_NAME="${VERSION_NAME:-2.7}"
+VERSION_NAME="${VERSION_NAME:-2.8}"
 
 echo "==> 0/5 生成 Config（log=${LOG_ENABLED}）"
 mkdir -p build/gen/com/vip/hook
@@ -57,7 +63,7 @@ echo "==> 4/5 打包（aapt2 编译资源 + link + zip）"
       --manifest AndroidManifest.xml -I "$AJ" \
       build/res.zip \
       --min-sdk-version 21 --target-sdk-version 34 \
-      --version-code 5 --version-name "$VERSION_NAME"
+      --version-code 6 --version-name "$VERSION_NAME"
 zip -q -X -j build/base.apk build/classes.dex
 zip -q -X build/base.apk assets/xposed_init
 
