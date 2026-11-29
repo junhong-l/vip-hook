@@ -88,11 +88,13 @@ public class HookMain implements IXposedHookLoadPackage {
     private static final String PKG_FANQIE = "com.dragon.read";
     private static final String PKG_HONGGUO = "com.phoenix.read";
     private static final String PKG_COOLAPK = "com.coolapk.market";
+    private static final String PKG_PIPIXIA = "com.sup.android.superb";
 
     private static final String[] TARGET_PACKAGES = {
             PKG_FANQIE,
             PKG_HONGGUO,
-            PKG_COOLAPK
+            PKG_COOLAPK,
+            PKG_PIPIXIA
     };
 
     /**
@@ -219,6 +221,12 @@ public class HookMain implements IXposedHookLoadPackage {
         if (PKG_COOLAPK.equals(pkg)) {
             hooked += hookCoolapkAds();
             plog(TAG + pkg + " 已加载，广告相关 hook 数=" + hooked);
+            return;
+        }
+
+        if (PKG_PIPIXIA.equals(pkg)) {
+            hooked += hookPipixia(cl);
+            plog(TAG + pkg + " 已加载，皮皮虾 hook 数=" + hooked);
             return;
         }
 
@@ -1278,6 +1286,279 @@ public class HookMain implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
         }
         plog(sb.toString());
+    }
+
+    /* ==================== 皮皮虾：广告 / 福利 tab / 红包挂件 ==================== */
+
+    /** 信息流响应，data 是 List<AbsFeedCell>；广告 cell 都在 bean.ad 包下。 */
+    private static final String CLS_PPX_FEED_RESPONSE =
+            "com.sup.android.mi.feed.repo.bean.FeedResponse";
+
+    /** 广告 cell 的包前缀（AdFeedCell / AdFeedLiveCell）。 */
+    private static final String PPX_AD_CELL_PREFIX = "com.sup.android.mi.feed.repo.bean.ad.";
+
+    /** 底部 tab 的 TabHost 包装类，a(FragmentActivity, List<TabEntry>) 里逐项创建 tab。 */
+    private static final String CLS_PPX_TAB_HOST = "com.sup.android.base.main.bottom.b";
+
+    /** “福利”tab 的 tag，标题是 R.string.tab_fuli。 */
+    private static final String PPX_TAB_TASK = "task";
+
+    /** 右上角“看视频赚现金”红包挂件。 */
+    private static final String CLS_PPX_PENDANT =
+            "com.bytedance.ug.sdk.luckydog.task.newTimer.counter.pendant.LuckyCounterPendantView";
+
+    /** 开屏广告页。 */
+    private static final String CLS_PPX_SPLASH_ACTIVITY =
+            "com.sup.android.superb.m_ad.view.SplashAdActivity";
+
+    private static int hookPipixia(ClassLoader cl) {
+        int n = 0;
+        n += b(hookPipixiaFeedAds(cl));
+        n += b(hookPipixiaBottomTab(cl));
+        n += b(hookPipixiaPendant(cl));
+        n += b(hookPipixiaSplash());
+        return n;
+    }
+
+    /**
+     * 信息流广告：皮皮虾把广告作为 {@code AdFeedCell} 混在 {@code FeedResponse.data}
+     * 里下发，直接在这个列表里过滤掉，后续 docker 自然不会创建广告卡片，也不会留空白。
+     */
+    private static boolean hookPipixiaFeedAds(ClassLoader cl) {
+        try {
+            Class<?> response = XposedHelpers.findClass(CLS_PPX_FEED_RESPONSE, cl);
+            XposedHelpers.findAndHookMethod(response, "getData", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Object result = param.getResult();
+                    if (!(result instanceof List)) {
+                        return;
+                    }
+                    try {
+                        List<?> cells = (List<?>) result;
+                        List<Object> ads = new ArrayList<>();
+                        for (Object cell : cells) {
+                            if (cell != null && cell.getClass().getName()
+                                    .startsWith(PPX_AD_CELL_PREFIX)) {
+                                ads.add(cell);
+                            }
+                        }
+                        if (ads.isEmpty()) {
+                            return;
+                        }
+                        try {
+                            cells.removeAll(ads);
+                        } catch (Throwable immutable) {
+                            // 只读列表：返回过滤后的副本，调用方仍然拿不到广告 cell
+                            List<Object> kept = new ArrayList<>(cells.size());
+                            for (Object cell : cells) {
+                                if (!ads.contains(cell)) {
+                                    kept.add(cell);
+                                }
+                            }
+                            param.setResult(kept);
+                        }
+                        plog(TAG + "皮皮虾：已过滤信息流广告 cell " + ads.size() + " 条");
+                    } catch (Throwable ignored) {
+                        // 单次响应过滤失败不影响其它 hook
+                    }
+                }
+            });
+            plog(TAG + "皮皮虾：信息流广告过滤已挂载");
+            return true;
+        } catch (Throwable t) {
+            plog(TAG + "皮皮虾：信息流广告 hook 失败: " + t);
+            return false;
+        }
+    }
+
+    /**
+     * 底部 tab：{@code MainBottomBarController.b()} 会构造
+     * home / task（福利）/ message / mine 四个 entry，交给
+     * {@code b.a(FragmentActivity, List)} 逐个建 tab。这里在建之前把 tag 为
+     * "task" 的 entry 从列表里删掉，tab 数量直接变成 3 个。
+     */
+    private static boolean hookPipixiaBottomTab(ClassLoader cl) {
+        try {
+            Class<?> host = XposedHelpers.findClass(CLS_PPX_TAB_HOST, cl);
+            Method target = null;
+            for (Method m : host.getDeclaredMethods()) {
+                if (!"a".equals(m.getName())) {
+                    continue;
+                }
+                Class<?>[] types = m.getParameterTypes();
+                if (types.length == 2 && types[1] == List.class) {
+                    target = m;
+                    break;
+                }
+            }
+            if (target == null) {
+                plog(TAG + "皮皮虾：未找到底部 tab 构建方法");
+                return false;
+            }
+            XposedBridge.hookMethod(target, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args == null || param.args.length < 2
+                            || !(param.args[1] instanceof List)) {
+                        return;
+                    }
+                    try {
+                        List<?> tabs = (List<?>) param.args[1];
+                        Iterator<?> it = tabs.iterator();
+                        while (it.hasNext()) {
+                            Object tab = it.next();
+                            Object tag = null;
+                            try {
+                                tag = XposedHelpers.getObjectField(tab, "a");
+                            } catch (Throwable ignored) {
+                                // entry 结构变化时跳过
+                            }
+                            if (PPX_TAB_TASK.equals(String.valueOf(tag))) {
+                                it.remove();
+                                plog(TAG + "皮皮虾：已移除底部「福利」tab");
+                            }
+                        }
+                    } catch (Throwable t) {
+                        plog(TAG + "皮皮虾：移除福利 tab 失败: " + t);
+                    }
+                }
+            });
+
+            // 频道更新时 MainBottomBarController 会调用
+            // a(Context, int, TabEntry, OnClickListener) 单独替换第 1 个 tab
+            // （task 福利），不拦的话福利 tab 会被重新加回来。
+            for (Method m : host.getDeclaredMethods()) {
+                if (!"a".equals(m.getName())) {
+                    continue;
+                }
+                Class<?>[] types = m.getParameterTypes();
+                if (types.length != 4 || types[1] != int.class) {
+                    continue;
+                }
+                try {
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args == null || param.args.length < 3) {
+                                return;
+                            }
+                            try {
+                                Object tag = XposedHelpers.getObjectField(param.args[2], "a");
+                                if (PPX_TAB_TASK.equals(String.valueOf(tag))) {
+                                    param.setResult(null);
+                                    plog(TAG + "皮皮虾：已拦截福利 tab 的动态更新");
+                                }
+                            } catch (Throwable ignored) {
+                                // entry 结构变化时放行
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {
+                    // 该重载挂不上不影响启动时的列表过滤
+                }
+                break;
+            }
+            plog(TAG + "皮皮虾：底部 tab hook 已挂载");
+            return true;
+        } catch (Throwable t) {
+            plog(TAG + "皮皮虾：底部 tab hook 失败: " + t);
+            return false;
+        }
+    }
+
+    /**
+     * 右上角红包挂件：luckydog 的 {@code LuckyCounterPendantView} 由 wrapper
+     * 直接 addView 到 Activity 根布局。这里创建时隐藏，并盯住 setVisibility，
+     * 防止宿主的 {@code showPendant()} 再把它置为可见。
+     *
+     * <p>6.6.5 的 dex 里这个类被 R8 混淆成 {@code ...pendant.b}，Kotlin metadata
+     * 只保留了源码名，所以两个名字都尝试。
+     */
+    private static boolean hookPipixiaPendant(ClassLoader cl) {
+        try {
+            Class<?> pendant = findFirstClass(cl, new String[]{
+                    "com.bytedance.ug.sdk.luckydog.task.newTimer.counter.pendant.b",
+                    CLS_PPX_PENDANT
+            });
+            if (pendant == null) {
+                plog(TAG + "皮皮虾：未找到红包挂件类");
+                return false;
+            }
+            final Class<?> pendantClass = pendant;
+            int hooked = 0;
+            for (Constructor<?> ctor : pendantClass.getDeclaredConstructors()) {
+                try {
+                    XposedBridge.hookMethod(ctor, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (param.thisObject instanceof View) {
+                                ((View) param.thisObject).setVisibility(View.GONE);
+                                plog(TAG + "皮皮虾：已隐藏看视频红包挂件");
+                            }
+                        }
+                    });
+                    hooked++;
+                } catch (Throwable ignored) {
+                    // 单个构造函数挂不上不影响其它
+                }
+            }
+            XposedHelpers.findAndHookMethod(View.class, "setVisibility", int.class, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (!(param.thisObject instanceof View)
+                            || !pendantClass.isInstance(param.thisObject)) {
+                        return;
+                    }
+                    View view = (View) param.thisObject;
+                    if (view.getVisibility() != View.GONE) {
+                        view.setVisibility(View.GONE);
+                    }
+                }
+            });
+            if (hooked > 0) {
+                plog(TAG + "皮皮虾：红包挂件 hook 已挂载");
+            }
+            return hooked > 0;
+        } catch (Throwable t) {
+            plog(TAG + "皮皮虾：红包挂件 hook 失败: " + t);
+            return false;
+        }
+    }
+
+    /** 开屏广告页：MainActivity 在下面，直接 finish 即可。 */
+    private static boolean hookPipixiaSplash() {
+        try {
+            XposedHelpers.findAndHookMethod(Activity.class, "onCreate", Bundle.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!(param.thisObject instanceof Activity)) {
+                        return;
+                    }
+                    Activity activity = (Activity) param.thisObject;
+                    if (!CLS_PPX_SPLASH_ACTIVITY.equals(activity.getClass().getName())) {
+                        return;
+                    }
+                    try {
+                        activity.getWindow().addFlags(
+                                android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+                    } catch (Throwable ignored) {
+                        // 窗口还没 attach 时忽略
+                    }
+                    try {
+                        activity.finish();
+                        activity.overridePendingTransition(0, 0);
+                        plog(TAG + "皮皮虾：已跳过开屏广告页");
+                    } catch (Throwable t) {
+                        plog(TAG + "皮皮虾：结束开屏广告页失败: " + t);
+                    }
+                }
+            });
+            return true;
+        } catch (Throwable t) {
+            plog(TAG + "皮皮虾：开屏 hook 失败: " + t);
+            return false;
+        }
     }
 
     /* ==================== 通用工具 ==================== */
