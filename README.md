@@ -6,7 +6,7 @@
 |---|---|
 | 包名 | `com.vip.hook`（模块自身） |
 | 作用目标 | `com.dragon.read`（番茄小说）、`com.phoenix.read`（红果短剧）、`com.coolapk.market`（酷安）、`com.sup.android.superb`（皮皮虾） |
-| 产物 | `viphook.apk`，md5 `a3a3528e16511d47e7d1d4fc71daa7b3` |
+| 产物 | `viphook.apk`，md5 `1c8e7b120f64a61d8fea6048f3d85922` |
 | 运行环境 | 已 Root + LSPosed / EdXposed，Xposed API ≥ 54 |
 
 ## 项目做什么
@@ -135,7 +135,7 @@ XposedBridge.log("[viphook] " + pkg + " 已加载，生效 hook 数=" + n);
 校验产物：
 
 ```bash
-md5sum viphook.apk                          # a3a3528e16511d47e7d1d4fc71daa7b3
+md5sum viphook.apk                          # 1c8e7b120f64a61d8fea6048f3d85922
 unzip -p viphook.apk classes.dex | md5sum   # d316a2d2d0383896923e40b53a37514f
 unzip -l viphook.apk                        # manifest + resources.arsc + classes.dex + assets + 签名
 ```
