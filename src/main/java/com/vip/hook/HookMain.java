@@ -1303,18 +1303,102 @@ public class HookMain implements IXposedHookLoadPackage {
     /** “福利”tab 的 tag，标题是 R.string.tab_fuli。 */
     private static final String PPX_TAB_TASK = "task";
 
-    /** 右上角“看视频赚现金”红包挂件。 */
-    private static final String CLS_PPX_PENDANT =
-            "com.bytedance.ug.sdk.luckydog.task.newTimer.counter.pendant.LuckyCounterPendantView";
-
     /** 开屏广告页。 */
     private static final String CLS_PPX_SPLASH_ACTIVITY =
             "com.sup.android.superb.m_ad.view.SplashAdActivity";
+
+    /** 右上角红包挂件的三条继承体系；具体子类在 dex 里都是单字母混淆名。 */
+    private static final String[] PPX_PENDANT_BASES = {
+            // AbsLuckyDogPendantView：LuckyDogPendantView / LuckyPendantView（详情页常见）
+            "com.bytedance.ug.sdk.luckydog.api.task.pendant.b",
+            // AbsLuckyDogCounterPendantView：LuckyCounterPendantView（首页计数挂件）
+            "com.bytedance.ug.sdk.luckydog.api.task.pendant.a",
+            // AbsNormalTimerTaskPendantView：LuckyCommonPendantView（通用计时挂件）
+            "com.bytedance.ug.sdk.luckydog.task.tasktimer.view.a",
+            // 源码名兜底：未混淆的版本直接按名字找
+            "com.bytedance.ug.sdk.luckydog.api.task.pendant.AbsLuckyDogPendantView",
+            "com.bytedance.ug.sdk.luckydog.api.task.pendant.AbsLuckyDogCounterPendantView",
+            "com.bytedance.ug.sdk.luckydog.task.tasktimer.view.AbsNormalTimerTaskPendantView"
+    };
+
+    /**
+     * 右上角红包挂件：按**基类**挂构造函数，覆盖首页、详情页、帖子内所有子类。
+     *
+     * <p>具体挂件类（LuckyCounterPendantView / LuckyDogPendantView / LuckyPendantView /
+     * LuckyCommonPendantView）都继承这三条基类之一，子类构造时一定会走基类构造，
+     * 所以不需要逐个枚举具体类。创建后设 GONE，并盯住 setVisibility 防止宿主
+     * {@code showPendant()} 再置为可见。
+     */
+    private static boolean hookPipixiaPendant(ClassLoader cl) {
+        try {
+            List<Class<?>> bases = new ArrayList<>();
+            for (String name : PPX_PENDANT_BASES) {
+                try {
+                    Class<?> base = XposedHelpers.findClass(name, cl);
+                    if (base != null && !bases.contains(base)) {
+                        bases.add(base);
+                    }
+                } catch (Throwable ignored) {
+                    // 该版本没有这个基类
+                }
+            }
+            if (bases.isEmpty()) {
+                plog(TAG + "皮皮虾：未找到红包挂件基类");
+                return false;
+            }
+            int hooked = 0;
+            for (Class<?> base : bases) {
+                for (Constructor<?> ctor : base.getDeclaredConstructors()) {
+                    try {
+                        XposedBridge.hookMethod(ctor, new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                if (param.thisObject instanceof View) {
+                                    ((View) param.thisObject).setVisibility(View.GONE);
+                                    plog(TAG + "皮皮虾：已隐藏红包挂件 "
+                                            + param.thisObject.getClass().getName());
+                                }
+                            }
+                        });
+                        hooked++;
+                    } catch (Throwable ignored) {
+                        // 单个构造函数挂不上不影响其它
+                    }
+                }
+            }
+            final List<Class<?>> pendantBases = bases;
+            XposedHelpers.findAndHookMethod(View.class, "setVisibility", int.class, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (!(param.thisObject instanceof View)) {
+                        return;
+                    }
+                    for (Class<?> base : pendantBases) {
+                        if (base.isInstance(param.thisObject)) {
+                            View view = (View) param.thisObject;
+                            if (view.getVisibility() != View.GONE) {
+                                view.setVisibility(View.GONE);
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+            if (hooked > 0) {
+                plog(TAG + "皮皮虾：红包挂件 hook 已挂载（基类 " + bases.size() + " 个）");
+            }
+            return hooked > 0;
+        } catch (Throwable t) {
+            plog(TAG + "皮皮虾：红包挂件 hook 失败: " + t);
+            return false;
+        }
+    }
 
     private static int hookPipixia(ClassLoader cl) {
         int n = 0;
         n += b(hookPipixiaFeedAds(cl));
         n += b(hookPipixiaBottomTab(cl));
+        n += b(hookPipixiaTabLabelFallback());
         n += b(hookPipixiaPendant(cl));
         n += b(hookPipixiaSplash());
         return n;
@@ -1404,19 +1488,17 @@ public class HookMain implements IXposedHookLoadPackage {
                         return;
                     }
                     try {
+                        Context context = param.args[0] instanceof Context
+                                ? (Context) param.args[0] : null;
                         List<?> tabs = (List<?>) param.args[1];
                         Iterator<?> it = tabs.iterator();
                         while (it.hasNext()) {
                             Object tab = it.next();
-                            Object tag = null;
-                            try {
-                                tag = XposedHelpers.getObjectField(tab, "a");
-                            } catch (Throwable ignored) {
-                                // entry 结构变化时跳过
-                            }
-                            if (PPX_TAB_TASK.equals(String.valueOf(tag))) {
+                            if (isWelfareTab(tab, context)) {
                                 it.remove();
                                 plog(TAG + "皮皮虾：已移除底部「福利」tab");
+                            } else if (LOG) {
+                                plog(TAG + "皮皮虾：保留 tab " + describeTab(tab, context));
                             }
                         }
                     } catch (Throwable t) {
@@ -1444,8 +1526,9 @@ public class HookMain implements IXposedHookLoadPackage {
                                 return;
                             }
                             try {
-                                Object tag = XposedHelpers.getObjectField(param.args[2], "a");
-                                if (PPX_TAB_TASK.equals(String.valueOf(tag))) {
+                                Context context = param.args[0] instanceof Context
+                                        ? (Context) param.args[0] : null;
+                                if (isWelfareTab(param.args[2], context)) {
                                     param.setResult(null);
                                     plog(TAG + "皮皮虾：已拦截福利 tab 的动态更新");
                                 }
@@ -1467,63 +1550,150 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
 
-    /**
-     * 右上角红包挂件：luckydog 的 {@code LuckyCounterPendantView} 由 wrapper
-     * 直接 addView 到 Activity 根布局。这里创建时隐藏，并盯住 setVisibility，
-     * 防止宿主的 {@code showPendant()} 再把它置为可见。
-     *
-     * <p>6.6.5 的 dex 里这个类被 R8 混淆成 {@code ...pendant.b}，Kotlin metadata
-     * 只保留了源码名，所以两个名字都尝试。
-     */
-    private static boolean hookPipixiaPendant(ClassLoader cl) {
-        try {
-            Class<?> pendant = findFirstClass(cl, new String[]{
-                    "com.bytedance.ug.sdk.luckydog.task.newTimer.counter.pendant.b",
-                    CLS_PPX_PENDANT
-            });
-            if (pendant == null) {
-                plog(TAG + "皮皮虾：未找到红包挂件类");
-                return false;
-            }
-            final Class<?> pendantClass = pendant;
-            int hooked = 0;
-            for (Constructor<?> ctor : pendantClass.getDeclaredConstructors()) {
-                try {
-                    XposedBridge.hookMethod(ctor, new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            if (param.thisObject instanceof View) {
-                                ((View) param.thisObject).setVisibility(View.GONE);
-                                plog(TAG + "皮皮虾：已隐藏看视频红包挂件");
-                            }
-                        }
-                    });
-                    hooked++;
-                } catch (Throwable ignored) {
-                    // 单个构造函数挂不上不影响其它
-                }
-            }
-            XposedHelpers.findAndHookMethod(View.class, "setVisibility", int.class, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (!(param.thisObject instanceof View)
-                            || !pendantClass.isInstance(param.thisObject)) {
-                        return;
-                    }
-                    View view = (View) param.thisObject;
-                    if (view.getVisibility() != View.GONE) {
-                        view.setVisibility(View.GONE);
-                    }
-                }
-            });
-            if (hooked > 0) {
-                plog(TAG + "皮皮虾：红包挂件 hook 已挂载");
-            }
-            return hooked > 0;
-        } catch (Throwable t) {
-            plog(TAG + "皮皮虾：红包挂件 hook 失败: " + t);
+    /** 判断一个 tab entry 是不是「福利」：tag=task，或标题文本是“福利”。 */
+    private static boolean isWelfareTab(Object entry, Context context) {
+        if (entry == null) {
             return false;
         }
+        try {
+            Object tag = XposedHelpers.getObjectField(entry, "a");
+            if (PPX_TAB_TASK.equals(String.valueOf(tag))) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+            // 字段结构变化时继续看标题
+        }
+        try {
+            Object direct = XposedHelpers.getObjectField(entry, "c");
+            if (direct instanceof String && "福利".equals(((String) direct).trim())) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+            // 没有直接标题字段
+        }
+        try {
+            Object res = XposedHelpers.getObjectField(entry, "b");
+            if (context != null && res instanceof Integer && ((Integer) res) != 0
+                    && "福利".equals(context.getString((Integer) res).trim())) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+            // 资源 id 解析失败
+        }
+        return false;
+    }
+
+    /** 日志用：tag + 可读标题。 */
+    private static String describeTab(Object entry, Context context) {
+        String tag = "?";
+        String title = "?";
+        try {
+            tag = String.valueOf(XposedHelpers.getObjectField(entry, "a"));
+        } catch (Throwable ignored) {
+            // 结构变化
+        }
+        try {
+            Object direct = XposedHelpers.getObjectField(entry, "c");
+            if (direct instanceof String && !((String) direct).isEmpty()) {
+                title = (String) direct;
+            } else {
+                Object res = XposedHelpers.getObjectField(entry, "b");
+                if (context != null && res instanceof Integer && ((Integer) res) != 0) {
+                    title = context.getString((Integer) res);
+                }
+            }
+        } catch (Throwable ignored) {
+            // 结构变化
+        }
+        return "tag=" + tag + " title=" + title;
+    }
+
+    /**
+     * 兜底：按 tab 文案“福利”直接隐藏 tab 视图。
+     *
+     * <p>列表过滤依赖 entry 结构，版本变化或动态注入时可能漏；这里盯住
+     * {@code TextView.setText}，发现底部 TabWidget 里出现“福利”标题就把该 tab
+     * GONE + 宽高压 0，并调用宿主自己的重排方法按可见 tab 数量重新分配宽度。
+     */
+    private static boolean hookPipixiaTabLabelFallback() {
+        try {
+            XposedHelpers.findAndHookMethod(TextView.class, "setText",
+                    CharSequence.class, TextView.BufferType.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (!(param.thisObject instanceof TextView)
+                                    || param.args[0] == null
+                                    || !(param.args[0] instanceof CharSequence)) {
+                                return;
+                            }
+                            if (!"福利".equals(param.args[0].toString().trim())) {
+                                return;
+                            }
+                            final TextView label = (TextView) param.thisObject;
+                            final Runnable hide = new Runnable() {
+                                @Override
+                                public void run() {
+                                    hideWelfareTab(label);
+                                }
+                            };
+                            // setText 时 tab 可能还没 add 到 TabWidget，等两拍再找
+                            label.postDelayed(hide, 80);
+                            label.postDelayed(hide, 500);
+                        }
+                    });
+            return true;
+        } catch (Throwable t) {
+            plog(TAG + "皮皮虾：福利 tab 文案兜底 hook 失败: " + t);
+            return false;
+        }
+    }
+
+    private static void hideWelfareTab(TextView label) {
+        try {
+            final View tab = findTabRoot(label);
+            if (tab == null || tab.getVisibility() == View.GONE) {
+                return;
+            }
+            tab.setVisibility(View.GONE);
+            ViewGroup.LayoutParams lp = tab.getLayoutParams();
+            if (lp != null) {
+                lp.width = 0;
+                lp.height = 0;
+                tab.setLayoutParams(lp);
+            }
+            // 调用 BaseTabEntry.f()，按当前可见 tab 数量重新分配宽度
+            try {
+                Class<?> host = Class.forName(CLS_PPX_TAB_HOST, false,
+                        label.getContext().getClassLoader());
+                Object instance = host.getDeclaredMethod("a").invoke(null);
+                Method relayout = host.getDeclaredMethod("f");
+                relayout.setAccessible(true);
+                relayout.invoke(instance);
+            } catch (Throwable ignored) {
+                // 重排失败只影响宽度，tab 已经隐藏
+            }
+            plog(TAG + "皮皮虾：已按文案隐藏「福利」tab");
+        } catch (Throwable t) {
+            plog(TAG + "皮皮虾：隐藏福利 tab 失败: " + t);
+        }
+    }
+
+    /** 从 tab 标题 TextView 往上找到 TabWidget 的直接子 View。 */
+    private static View findTabRoot(View view) {
+        View current = view;
+        for (int depth = 0; depth < 6 && current != null; depth++) {
+            ViewParent parent = current.getParent();
+            if (!(parent instanceof View)) {
+                return null;
+            }
+            View parentView = (View) parent;
+            if (parentView.getClass().getName().contains("TabWidget")
+                    || parentView.getId() == android.R.id.tabs) {
+                return current;
+            }
+            current = parentView;
+        }
+        return null;
     }
 
     /** 开屏广告页：MainActivity 在下面，直接 finish 即可。 */
