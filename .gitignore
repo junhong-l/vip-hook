@@ -16,3 +16,6 @@ viphook-*.apk
 # 任何密钥副本/备份
 *keystore*
 *.bak
+
+# CodeGraph 索引
+.codegraph/
