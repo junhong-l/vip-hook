@@ -9,11 +9,14 @@ import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.Window;
+import android.view.WindowManager;
 import android.widget.TextView;
 
 import java.io.File;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Member;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -498,6 +501,8 @@ public class HookMain implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) {
                         // 资源解析失败不影响下面的广告 Activity 拦截
                     }
+                    scheduleSplashDiag(activity);
+                    probeSplashClasses(activity);
                 }
 
                 @Override
@@ -516,9 +521,13 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    if (param.thisObject instanceof Activity
-                            && isAdActivity((Activity) param.thisObject)) {
-                        killAdActivity((Activity) param.thisObject, false);
+                    if (!(param.thisObject instanceof Activity)) {
+                        return;
+                    }
+                    Activity activity = (Activity) param.thisObject;
+                    scheduleSplashDiag(activity);
+                    if (isAdActivity(activity)) {
+                        killAdActivity(activity, false);
                     }
                 }
             });
@@ -599,7 +608,267 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * 兼容性 hook。
+     *
+     * <p>酷安的易盾壳会在 App 进程里塞一个阉割版
+     * {@code de.robv.android.xposed.XposedBridge}（只剩 {@code log}，没有 {@code hookMethod}），
+     * 直接调用会抛 {@code NoSuchMethodError}，而且是在钩子安装阶段静默失效——
+     * 表现就是「开屏容器藏得住、Fragment 的生命周期钩子却一个都没装上」。
+     * 这里统一改走 {@code XposedHelpers.findAndHookMethod/Constructor}，
+     * 框架侧那条路不经过壳里的假类。
+     */
+    private static boolean hookMemberCompat(Member member, XC_MethodHook callback, String label) {
+        if (member == null) {
+            return false;
+        }
+        try {
+            Class<?> clazz = member.getDeclaringClass();
+            Class<?>[] types;
+            Object[] args;
+            if (member instanceof Method) {
+                types = ((Method) member).getParameterTypes();
+                args = new Object[types.length + 1];
+                System.arraycopy(types, 0, args, 0, types.length);
+                args[types.length] = callback;
+                XposedHelpers.findAndHookMethod(clazz, member.getName(), args);
+            } else if (member instanceof Constructor) {
+                types = ((Constructor<?>) member).getParameterTypes();
+                args = new Object[types.length + 1];
+                System.arraycopy(types, 0, args, 0, types.length);
+                args[types.length] = callback;
+                XposedHelpers.findAndHookConstructor(clazz, args);
+            } else {
+                XposedBridge.hookMethod(member, callback);
+            }
+            return true;
+        } catch (Throwable t) {
+            plog(TAG + "hook 失败(" + label + "): " + t);
+            return false;
+        }
+    }
+
+    /* -------- 开屏诊断（仅 LOG 构建，release 版里是死代码） -------- */
+
+    /**
+     * 每个 Activity 只抓一轮现场。
+     *
+     * <p>开屏问题都是「看不见但挡着」这类视觉/触摸错位，靠猜没用：这里在 Activity
+     * 出现后的 0.3s / 1.2s / 2.6s 把窗口标志和整棵 decor 视图树打进日志，
+     * 一眼就能看出是哪个 View 盖住了屏幕、状态栏是谁藏的。
+     */
+    private static final Set<String> DIAG_DONE = Collections.synchronizedSet(new HashSet<String>());
+
+    private static void scheduleSplashDiag(final Activity activity) {
+        if (!LOG || activity == null) {
+            return;
+        }
+        final String key = activity.getClass().getName() + "@"
+                + Integer.toHexString(System.identityHashCode(activity));
+        if (!DIAG_DONE.add(key)) {
+            return;
+        }
+        final long[] delays = {300L, 1200L, 2600L};
+        for (final long delay : delays) {
+            try {
+                activity.getWindow().getDecorView().postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        dumpSplashDiag(activity, delay);
+                    }
+                }, delay);
+            } catch (Throwable ignored) {
+                // 窗口还没建立就放弃这一轮
+            }
+        }
+    }
+
+    private static void dumpSplashDiag(Activity activity, long atMs) {
+        try {
+            Window window = activity.getWindow();
+            View decor = window == null ? null : window.getDecorView();
+            WindowManager.LayoutParams attrs = window == null ? null : window.getAttributes();
+            int flags = attrs == null ? 0 : attrs.flags;
+            StringBuilder head = new StringBuilder();
+            head.append("[diag+").append(atMs).append("ms] ")
+                    .append(activity.getClass().getName())
+                    .append(" finishing=").append(activity.isFinishing())
+                    .append(" flags=0x").append(Integer.toHexString(flags));
+            if ((flags & WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0) {
+                head.append("(FLAG_FULLSCREEN)");
+            }
+            if ((flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) {
+                head.append("(NOT_TOUCHABLE)");
+            }
+            head.append(" sysUi=0x")
+                    .append(decor == null ? "?" : Integer.toHexString(decor.getSystemUiVisibility()))
+                    .append(" intent=").append(describeIntent(activity.getIntent()));
+            plog(TAG + head);
+            if (decor != null) {
+                StringBuilder tree = new StringBuilder();
+                dumpViewTree(tree, decor, 0, new int[]{0});
+                plog(TAG + "[diag] decor 视图树:\n" + tree);
+            }
+        } catch (Throwable t) {
+            plog(TAG + "[diag] 抓现场失败: " + t);
+        }
+    }
+
+    /** 递归打出视图树：类名#id 可见性 alpha 尺寸，命中广告视图的关键信息都在这一行里。 */
+    private static void dumpViewTree(StringBuilder sb, View view, int depth, int[] budget) {
+        if (view == null || depth > 16 || budget[0] >= 160) {
+            return;
+        }
+        budget[0]++;
+        for (int i = 0; i < depth; i++) {
+            sb.append("  ");
+        }
+        sb.append(view.getClass().getName());
+        int id = view.getId();
+        if (id != View.NO_ID) {
+            String name = resName(view, id);
+            if (name != null) {
+                sb.append('#').append(name);
+            }
+        }
+        sb.append(" vis=").append(visibilityName(view.getVisibility()))
+                .append(" a=").append(String.format(Locale.US, "%.2f", view.getAlpha()))
+                .append(' ').append(view.getWidth()).append('x').append(view.getHeight());
+        if (view.isClickable()) {
+            sb.append(" clickable");
+        }
+        if (!view.isAttachedToWindow()) {
+            sb.append(" detached");
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            if (group.getChildCount() > 0) {
+                sb.append(" children=").append(group.getChildCount());
+            }
+        }
+        sb.append('\n');
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                dumpViewTree(sb, group.getChildAt(i), depth + 1, budget);
+            }
+        }
+    }
+
+    private static String visibilityName(int visibility) {
+        switch (visibility) {
+            case View.VISIBLE:
+                return "V";
+            case View.INVISIBLE:
+                return "I";
+            case View.GONE:
+                return "G";
+            default:
+                return String.valueOf(visibility);
+        }
+    }
+
+    private static String resName(View view, int id) {
+        synchronized (ID_NAMES) {
+            if (ID_NAMES.containsKey(id)) {
+                String cached = ID_NAMES.get(id);
+                return cached == null || cached.isEmpty() ? null : cached;
+            }
+        }
+        String name = null;
+        try {
+            name = view.getResources().getResourceEntryName(id);
+        } catch (Throwable ignored) {
+            // 非本包资源
+        }
+        synchronized (ID_NAMES) {
+            ID_NAMES.put(id, name == null ? "" : name);
+        }
+        return name;
+    }
+
+    private static String describeIntent(Intent intent) {
+        if (intent == null) {
+            return "null";
+        }
+        return intent.getComponent() != null
+                ? intent.getComponent().flattenToShortString()
+                : String.valueOf(intent.getAction());
+    }
+
     /* -------- 内嵌开屏 SplashAdFragment -------- */
+
+    /** 已经主动解析过开屏类，避免每次 Activity 生命周期都去 findClass。 */
+    private static volatile boolean sSplashClassesProbed = false;
+
+    /**
+     * 主动解析并接管开屏相关类。
+     *
+     * <p>踩过的坑：易盾壳里的类由 ART 直接解析，`ClassLoader.loadClass` 钩子只能看到
+     * `Class.forName` 这一类调用，静态引用的 `SplashAdFragment` 根本不会经过它，
+     * 结果是「开屏容器被隐藏了，但 Fragment 的生命周期钩子从没装上，SDK 的手势一直活着」。
+     * 这里在 Activity 起来后用 findClass 主动触发加载，把钩子补上。
+     */
+    private static void probeSplashClasses(Activity activity) {
+        if (sSplashClassesProbed || activity == null) {
+            return;
+        }
+        ClassLoader cl = activity.getClassLoader();
+        if (cl == null) {
+            return;
+        }
+        sSplashClassesProbed = true;
+        try {
+            Class<?> fragment = XposedHelpers.findClass(CLS_SPLASH_AD_FRAGMENT, cl);
+            hookSplashFragment(fragment);
+            plog(TAG + "已主动接管开屏 Fragment 类: " + fragment.getName());
+        } catch (Throwable t) {
+            plog(TAG + "开屏 Fragment 类解析失败: " + t);
+            sSplashClassesProbed = false;
+        }
+        try {
+            Class<?> splashView = XposedHelpers.findClass(
+                    "com.coolapk.market.view.splash.CoolapkSplashView", cl);
+            hookCoolapkSplashView(splashView);
+        } catch (Throwable ignored) {
+            // 该版本没有这个类
+        }
+    }
+
+    /** 开屏主视图（CoolapkSplashView）：一创建就退出可见性，避免它的点击/摇一摇层存活。 */
+    private static boolean hookCoolapkSplashView(Class<?> clazz) {
+        if (!sHookedSplashView) {
+            synchronized (HookMain.class) {
+                if (sHookedSplashView) {
+                    return true;
+                }
+                try {
+                    // stub 里没有 hookAllConstructors，直接遍历构造器逐个挂
+                    for (java.lang.reflect.Constructor<?> ctor : clazz.getDeclaredConstructors()) {
+                        hookMemberCompat(ctor, new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                if (param.thisObject instanceof View) {
+                                    View view = (View) param.thisObject;
+                                    view.setVisibility(View.GONE);
+                                    view.setClickable(false);
+                                    plog(TAG + "开屏主视图已隐藏: " + view.getClass().getName());
+                                }
+                            }
+                        }, "开屏主视图构造");
+                    }
+                    sHookedSplashView = true;
+                    return true;
+                } catch (Throwable t) {
+                    plog(TAG + "开屏主视图 hook 失败: " + t);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static volatile boolean sHookedSplashView = false;
 
     private static final Set<String> HOOKED_SPLASH_FRAGMENTS = new HashSet<>();
 
@@ -670,23 +939,23 @@ public class HookMain implements IXposedHookLoadPackage {
             plog(TAG + "开屏 Fragment 没有可用的生命周期方法，跳过");
             return false;
         }
-        try {
-            XposedBridge.hookMethod(lifecycle, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    Object fragment = param.thisObject;
-                    if (fragment == null || fragment.getClass() != fragmentClass) {
-                        return;
-                    }
-                    dismissSplashFragment(fragment);
+        final String lifecycleTag = lifecycleName;
+        boolean hookedOk = hookMemberCompat(lifecycle, new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                Object fragment = param.thisObject;
+                if (fragment == null || fragment.getClass() != fragmentClass) {
+                    return;
                 }
-            });
-            plog(TAG + "内嵌开屏已接管: " + fragmentClass.getName() + "#" + lifecycleName);
-            return true;
-        } catch (Throwable t) {
-            plog(TAG + "内嵌开屏 hook 失败: " + t);
+                logSplashFragmentState(fragment, lifecycleTag);
+                dismissSplashFragment(fragment);
+            }
+        }, "开屏 Fragment 生命周期");
+        if (!hookedOk) {
             return false;
         }
+        plog(TAG + "内嵌开屏已接管: " + fragmentClass.getName() + "#" + lifecycleName);
+        return true;
     }
 
     /** 在 Fragment 生命周期跑完之后，用宿主原生通道发一次关闭信号。 */
@@ -741,6 +1010,30 @@ public class HookMain implements IXposedHookLoadPackage {
                 }, 1500);
             }
         });
+    }
+
+    /** 记录开屏 Fragment 的视图状态：尺寸/可见性/父容器，用来判断「藏没藏住、挂在哪一层」。 */
+    private static void logSplashFragmentState(Object fragment, String lifecycleName) {
+        if (!LOG) {
+            return;
+        }
+        try {
+            Object view = fragment.getClass().getMethod("getView").invoke(fragment);
+            if (!(view instanceof View)) {
+                plog(TAG + "开屏 Fragment#" + lifecycleName + " 无视图");
+                return;
+            }
+            View v = (View) view;
+            plog(TAG + "开屏 Fragment#" + lifecycleName
+                    + " view=" + v.getClass().getName()
+                    + " vis=" + visibilityName(v.getVisibility())
+                    + " a=" + String.format(Locale.US, "%.2f", v.getAlpha())
+                    + " " + v.getWidth() + "x" + v.getHeight()
+                    + " parent=" + (v.getParent() == null
+                    ? "null" : v.getParent().getClass().getName()));
+        } catch (Throwable t) {
+            plog(TAG + "开屏 Fragment#" + lifecycleName + " 读视图失败: " + t);
+        }
     }
 
     /** 兜底：直接移除开屏 Fragment（只在宿主没有响应 FragmentResult 时调用）。 */
@@ -1065,6 +1358,9 @@ public class HookMain implements IXposedHookLoadPackage {
                                 return;
                             }
                             String name = (String) arg;
+                            if (LOG && name.startsWith("com.coolapk.market.view.splash.")) {
+                                plog(TAG + "加载开屏相关类: " + name);
+                            }
                             if (CLS_SPLASH_AD_FRAGMENT.equals(name)) {
                                 Object result = param.getResult();
                                 if (result instanceof Class) {
@@ -1156,7 +1452,7 @@ public class HookMain implements IXposedHookLoadPackage {
                 return;
             }
             try {
-                XposedBridge.hookMethod(target, new XC_MethodHook() {
+                hookMemberCompat(target, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
@@ -1177,7 +1473,7 @@ public class HookMain implements IXposedHookLoadPackage {
                             // 单个 holder 复位失败不影响绑定
                         }
                     }
-                });
+                }, "RecyclerView.Adapter#bindViewHolder");
                 sAdapterHooked = true;
                 plog(TAG + "列表绑定复位已挂载: " + target);
             } catch (Throwable t) {
@@ -1199,7 +1495,7 @@ public class HookMain implements IXposedHookLoadPackage {
         }
         for (Constructor<?> ctor : clazz.getDeclaredConstructors()) {
             try {
-                XposedBridge.hookMethod(ctor, new XC_MethodHook() {
+                hookMemberCompat(ctor, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         if (!(param.thisObject instanceof View)) {
@@ -1211,7 +1507,7 @@ public class HookMain implements IXposedHookLoadPackage {
                             scheduleHide(view, HIDE_RETRIES);
                         }
                     }
-                });
+                }, "广告控件构造");
             } catch (Throwable ignored) {
                 // 单个构造函数挂不上不影响其它
             }
@@ -1237,7 +1533,7 @@ public class HookMain implements IXposedHookLoadPackage {
             }
             final String label = clazz.getSimpleName() + "#" + m.getName();
             try {
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                hookMemberCompat(m, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         synchronized (HookMain.class) {
@@ -1253,7 +1549,7 @@ public class HookMain implements IXposedHookLoadPackage {
                         }
                         plog(TAG + "观察 " + label + " -> " + result);
                     }
-                });
+                }, "广告判定方法观察");
             } catch (Throwable ignored) {
                 // 单个方法挂不上不影响其它
             }

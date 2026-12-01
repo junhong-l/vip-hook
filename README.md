@@ -221,6 +221,17 @@ tab 的移除点选在配置落库那一层；但 `<clinit>` 里还写死了一�
 结束流程，手势监听还在，于是出现「看着是主界面，一滑却进了广告页」。正确做法是复用宿主
 自己的 FragmentResult 关闭通道，让 MainActivity 按正常流程移除开屏。
 
+还有一个更隐蔽的坑：**易盾壳会在 App 进程里塞一个阉割版 `XposedBridge`**（类名被改写成
+`sA.kB.…  .XposedBridge`，只剩 `log`，没有 `hookMethod`）。直接调用
+`XposedBridge.hookMethod(...)` 会抛 `NoSuchMethodError`，而且钩子是在安装阶段静默失败——
+日志里只会看到 `No static method hookMethod(...)`。表现就是「开屏容器藏得住，Fragment 的
+生命周期钩子却一个都没装上」。所以模块里所有动态钩子统一走
+`hookMemberCompat(...)`（内部改用 `XposedHelpers.findAndHookMethod/Constructor`）。
+
+另外，`ClassLoader.loadClass` 的钩子只能看到 `Class.forName` 这类调用；静态引用的类由 ART
+直接从 dex 解析，根本不经过它，`SplashAdFragment` 就是这样漏掉的。现在在 Activity 起来后
+用 `findClass(..., activity.getClassLoader())` 主动解析一次，把钩子补上。
+
 运行时侦察仍然保留（`LOG_ENABLED=true` 构建）：挂 `ClassLoader.loadClass` 记录加载到的广告相关类，
 用于后续把信息流广告也换成数据层过滤。
 

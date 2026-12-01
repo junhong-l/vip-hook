@@ -18,6 +18,11 @@ public final class XposedHelpers {
         return null;
     }
 
+    public static XC_MethodHook.Unhook findAndHookConstructor(
+            Class<?> clazz, Object... parameterTypesAndCallback) {
+        return null;
+    }
+
     public static Object getObjectField(Object obj, String fieldName) {
         return null;
     }
