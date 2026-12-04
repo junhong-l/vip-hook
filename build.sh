@@ -28,7 +28,8 @@ KS_PASS="${KS_PASS:-viphook}"
 KS_KEY_PASS="${KS_KEY_PASS:-$KS_PASS}"
 KS_ALIAS="${KS_ALIAS:-${ALIAS:-viphook}}"
 LOG_ENABLED="${LOG_ENABLED:-false}"
-VERSION_NAME="${VERSION_NAME:-3.2}"
+VERSION_NAME="${VERSION_NAME:-3.3}"
+VERSION_CODE="${VERSION_CODE:-11}"
 
 echo "==> 0/5 生成 Config（log=${LOG_ENABLED}）"
 mkdir -p build/gen/com/vip/hook
@@ -63,7 +64,7 @@ echo "==> 4/5 打包（aapt2 编译资源 + link + zip）"
       --manifest AndroidManifest.xml -I "$AJ" \
       build/res.zip \
       --min-sdk-version 21 --target-sdk-version 34 \
-      --version-code 10 --version-name "$VERSION_NAME"
+      --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
 zip -q -X -j build/base.apk build/classes.dex
 zip -q -X build/base.apk assets/xposed_init
 
@@ -81,5 +82,5 @@ fi
       --out "$OUT" build/aligned.apk
 "$BT/apksigner" verify --print-certs "$OUT" 2>/dev/null | head -2
 
-echo "==> 完成：$OUT ($(du -h "$OUT" | cut -f1))  version=$VERSION_NAME  log=$LOG_ENABLED"
+echo "==> 完成：$OUT ($(du -h "$OUT" | cut -f1))  version=$VERSION_NAME ($VERSION_CODE)  log=$LOG_ENABLED"
 echo "    dex md5: $(md5sum build/classes.dex | cut -d' ' -f1)"
