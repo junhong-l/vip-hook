@@ -203,6 +203,7 @@ schema、我的页入口）最后都收敛到 `LiveLiteActivity` 的两个静态
 | 入口 | `LiveLiteActivity$a` 的 `a(Context,long,Bundle)` / `b(Context,String)` | 置空 / 返回 false |
 | 中枢 | `com.dragon.read.component.biz.impl.NsLiveECImpl` | `handleSchema`、`handleRoomId` 返回 false；`enterLiveRoom`、`interceptHandleLiveSchema` 吞掉 |
 | 广告与卡片 | `com.dragon.read.ad.tomato.common.impl.LiveAdImpl`；`view.bookmall` 下的 `LiveRoomListHolder`、`LiveAvatarListHolder`、`BooksLiveHolder`、`EComLiveHolder(V2)`、`EComSearchLiveHolder`、`BookEcomLiveAreaCardHolder`；章末 `ChapterEndLiveCardItemView` | 不预拉流、点击不进场；holder 的 `itemView` 设 GONE 并压成 0 高 |
+| 推荐流直播卡（兜底） | 卡片自带的宿主类不固定，实测 7.4.7.32 的「直播中 / 点击进入直播间」预览卡就不在上面几个 Holder 里 | 双保险：`TextView.setText` 命中「直播中」「点击进入直播间」即隐藏整条 item；同时盯 `View.onAttachedToWindow`，按 `id/iw2`、`id/jqu` 两个角标控件命中同一逻辑（覆盖布局里写死文案、不走 setText 的情况）。隐藏用 `TAG_ITEM_ROOT` 标记，列表复用前由 `bindViewHolder` 复位可见性与原始高度 |
 
 隐藏类 hook 全部按「类名 + 方法名 + 参数个数」找方法再挂（`hookByName`），避免混淆参数类型导致
 `findAndHookMethod` 解析失败。

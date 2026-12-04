@@ -506,6 +506,13 @@ public class HookMain implements IXposedHookLoadPackage {
         n += hookLiveAd(cl);
         n += hookLiveFeedHolders(cl);
         n += hookLiveCardViews(cl);
+        if (hookLiveLabelHiding()) {
+            n++;
+        }
+        if (hookLiveTagViews()) {
+            n++;
+        }
+        hookLiveAdapterReset(cl);
         liveLog("直播 hook 组数=" + n);
         return n;
     }
@@ -719,6 +726,103 @@ public class HookMain implements IXposedHookLoadPackage {
             }
         }
         return n > 0 ? 1 : 0;
+    }
+
+    /**
+     * 直播预览卡兜底：推荐流里的直播卡是「原生 item + 文字角标」，不一定走前面那些
+     * Holder 类（实测 7.4.7.32 的卡片就有自己的宿主）。这里按文案定位：
+     * 「直播中」「点击进入直播间」出现时，把它所在的列表 item 整条隐藏。
+     */
+    private static boolean hookLiveLabelHiding() {
+        try {
+            XposedHelpers.findAndHookMethod(TextView.class, "setText",
+                    CharSequence.class, TextView.BufferType.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (!(param.thisObject instanceof TextView)
+                                    || !(param.args[0] instanceof CharSequence)) {
+                                return;
+                            }
+                            String text = param.args[0].toString().trim();
+                            if (!"直播中".equals(text) && !text.contains("点击进入直播间")) {
+                                return;
+                            }
+                            liveLog("命中直播卡文案: " + text);
+                            if (hideCardOf((TextView) param.thisObject)) {
+                                liveLog("已隐藏直播卡片: " + text);
+                            } else {
+                                liveLog("直播卡定位失败，未能隐藏: " + text);
+                            }
+                        }
+                    });
+            return true;
+        } catch (Throwable t) {
+            plog(TAG + "[直播] 直播卡片文案 hook 失败: " + t);
+            return false;
+        }
+    }
+
+    /** 「直播中」「点击进入直播间」两个文案控件的资源 id，首次使用时解析并缓存。 */
+    private static volatile int sLiveTagId = -1;
+    private static volatile int sLiveEnterId = -1;
+
+    private static int resolveId(View view, String name) {
+        try {
+            return view.getContext().getResources().getIdentifier(name, "id", PKG_HONGGUO);
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /**
+     * 按控件 id 兜底。
+     *
+     * <p>文案 hook 只能覆盖「运行时 setText」的路径；如果角标是布局里写死的
+     * {@code android:text}，绑定阶段就不会再调 setText。这里直接盯控件挂上窗口的时刻，
+     * 命中「直播中」/「点击进入直播间」这两个 id 就把整条 item 隐藏。
+     */
+    private static boolean hookLiveTagViews() {
+        try {
+            XposedHelpers.findAndHookMethod(View.class, "onAttachedToWindow", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (!(param.thisObject instanceof View)) {
+                        return;
+                    }
+                    View view = (View) param.thisObject;
+                    int tagId = sLiveTagId;
+                    int enterId = sLiveEnterId;
+                    if (tagId == -1 || enterId == -1) {
+                        tagId = resolveId(view, "iw2");
+                        enterId = resolveId(view, "jqu");
+                        sLiveTagId = tagId;
+                        sLiveEnterId = enterId;
+                    }
+                    int id = view.getId();
+                    if (id == 0 || (id != tagId && id != enterId)) {
+                        return;
+                    }
+                    if (hideCardOf(view)) {
+                        liveLog("已隐藏直播卡片(按 id): " + (id == tagId ? "直播中" : "点击进入直播间"));
+                    }
+                }
+            });
+            return true;
+        } catch (Throwable t) {
+            plog(TAG + "[直播] 直播角标 id hook 失败: " + t);
+            return false;
+        }
+    }
+
+    /** 红果不是加固包，适配器基类可以直接拿到；复用酷安的「绑定前复位」逻辑。 */
+    private static void hookLiveAdapterReset(ClassLoader cl) {
+        try {
+            Class<?> adapter = XposedHelpers.findClass(
+                    "androidx.recyclerview.widget.RecyclerView$Adapter", cl);
+            hookAdapterClass(adapter);
+        } catch (Throwable t) {
+            plog(TAG + "[直播] 列表复位 hook 失败: " + t);
+        }
     }
 
     /** 把直播 Holder 的 itemView 藏掉并压成 0 高，列表里不留空白占位。 */
@@ -1786,6 +1890,16 @@ public class HookMain implements IXposedHookLoadPackage {
                             }
                             View view = (View) itemView;
                             view.setTag(TAG_ITEM_ROOT, view);
+                            // 上一轮被压成 0 高的卡片，复用时要还原原始高度，否则会留下空白行
+                            Object original = view.getTag(TAG_ORIG_H);
+                            if (original instanceof Integer) {
+                                ViewGroup.LayoutParams lp = view.getLayoutParams();
+                                if (lp != null && lp.height != (Integer) original) {
+                                    lp.height = (Integer) original;
+                                    view.setLayoutParams(lp);
+                                }
+                                view.setTag(TAG_ORIG_H, null);
+                            }
                             if (view.getVisibility() != View.VISIBLE) {
                                 view.setVisibility(View.VISIBLE);
                             }

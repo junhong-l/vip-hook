@@ -28,8 +28,8 @@ KS_PASS="${KS_PASS:-viphook}"
 KS_KEY_PASS="${KS_KEY_PASS:-$KS_PASS}"
 KS_ALIAS="${KS_ALIAS:-${ALIAS:-viphook}}"
 LOG_ENABLED="${LOG_ENABLED:-false}"
-VERSION_NAME="${VERSION_NAME:-3.3}"
-VERSION_CODE="${VERSION_CODE:-11}"
+VERSION_NAME="${VERSION_NAME:-3.4}"
+VERSION_CODE="${VERSION_CODE:-12}"
 
 echo "==> 0/5 生成 Config（log=${LOG_ENABLED}）"
 mkdir -p build/gen/com/vip/hook
