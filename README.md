@@ -1,6 +1,6 @@
 # viphook
 
-一个约 30 KB 的 Xposed 模块：让**番茄小说**与**红果短剧**在本地表现为「已开通 VIP、全场景无广告、付费内容可读」，并给**酷安**做广告净化与界面精简。它不修改、不重打包、不重签名目标 App，只在运行时改写 App 自己的判断方法或数据列表。
+一个约 30 KB 的 Xposed 模块：让**番茄小说**与**红果短剧**在本地表现为「已开通 VIP、全场景无广告、付费内容可读」（红果另含**直播整体屏蔽**），并给**酷安**做广告净化与界面精简。它不修改、不重打包、不重签名目标 App，只在运行时改写 App 自己的判断方法或数据列表。
 
 | 项 | 值 |
 |---|---|
@@ -180,6 +180,7 @@ $BT/dexdump classesN.dex | awk -v RS="Class #" \
 |---|---|---|
 | 移除底部「赚钱」tab | 番茄小说 | hook `com.dragon.read.pages.main.m5` 中入参为 `BookStoreAlignmentData` 的方法（`p`），在落库前从 `tabBarList` / `tabBarTypes` 里剔除 `BottomTabBarItemType.LuckyBenefit` |
 | 移除底部「商城」tab | 红果短剧 | 同一套逻辑；红果的落库类是 `com.dragon.read.pages.main.b5`（同名 `m5` 只是 lambda），剔除 `ShopMall` |
+| 直播屏蔽 | 红果短剧 | 页面 `LiveLiteActivity` 直接 finish；入口 `LiveLiteActivity$a.a/b` 置空；中枢 `NsLiveECImpl` 的 `handleSchema` / `handleRoomId` / `enterLiveRoom` / `interceptHandleLiveSchema` 在页面创建前断链；`LiveAdImpl` 不预拉流、点不动；7 个直播 Holder + 章末直播卡一创建就隐藏 |
 | 酷安去广告 | 酷安 | 见下节 |
 | 作用域预置 | 三个 App | `res/values/arrays.xml` 的 `xposedscope`：`com.dragon.read` / `com.phoenix.read` / `com.coolapk.market` |
 
@@ -190,6 +191,21 @@ tab 的移除点选在配置落库那一层；但 `<clinit>` 里还写死了一�
 `android.util.Log.e("viphook", …)` 输出到 logcat——LSPosed 2.x 不一定会把模块日志写进 logcat，
 `adb logcat -s viphook` 是设备上最可靠的观察通道（需要 root 才能读全）。
 默认 release 版 `LOG=false` 是编译期常量，不产生任何日志输出、也不写文件。
+
+### 红果：直播屏蔽
+
+红果 7.4.7.32 的直播是「App 侧薄壳 + 字节直播插件」：所有入口（信息流卡、章末卡、`sslocal://webcast_room`
+schema、我的页入口）最后都收敛到 `LiveLiteActivity` 的两个静态启动方法。所以按下面四层一起断：
+
+| 层 | 目标 | 动作 |
+|---|---|---|
+| 页面 | `com.dragon.read.component.biz.impl.live.ui.LiveLiteActivity` | `onCreate` / `onStart` / `onResume` 之后 `finish()`（兜底） |
+| 入口 | `LiveLiteActivity$a` 的 `a(Context,long,Bundle)` / `b(Context,String)` | 置空 / 返回 false |
+| 中枢 | `com.dragon.read.component.biz.impl.NsLiveECImpl` | `handleSchema`、`handleRoomId` 返回 false；`enterLiveRoom`、`interceptHandleLiveSchema` 吞掉 |
+| 广告与卡片 | `com.dragon.read.ad.tomato.common.impl.LiveAdImpl`；`view.bookmall` 下的 `LiveRoomListHolder`、`LiveAvatarListHolder`、`BooksLiveHolder`、`EComLiveHolder(V2)`、`EComSearchLiveHolder`、`BookEcomLiveAreaCardHolder`；章末 `ChapterEndLiveCardItemView` | 不预拉流、点击不进场；holder 的 `itemView` 设 GONE 并压成 0 高 |
+
+隐藏类 hook 全部按「类名 + 方法名 + 参数个数」找方法再挂（`hookByName`），避免混淆参数类型导致
+`findAndHookMethod` 解析失败。
 
 ### 酷安：加固下的做法
 

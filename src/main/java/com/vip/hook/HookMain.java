@@ -241,6 +241,10 @@ public class HookMain implements IXposedHookLoadPackage {
             }
         }
 
+        if (PKG_HONGGUO.equals(pkg)) {
+            hooked += hookHongguoLive(cl);
+        }
+
         hooked += hookTabRemoval(cl, pkg);
 
         plog(TAG + pkg + " 已加载，生效 hook 数=" + hooked
@@ -434,6 +438,322 @@ public class HookMain implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /* ==================== 红果：直播屏蔽 ==================== */
+
+    /** 直播落地页：全 App 唯一的原生直播间。 */
+    private static final String CLS_LIVE_LITE_ACTIVITY =
+            "com.dragon.read.component.biz.impl.live.ui.LiveLiteActivity";
+
+    /** 直播页的静态启动入口：a(Context,long,Bundle) / b(Context,String)。 */
+    private static final String CLS_LIVE_LITE_ENTRY =
+            "com.dragon.read.component.biz.impl.live.ui.LiveLiteActivity$a";
+
+    /** 直播/电商中枢：schema 与 roomId 两个入口都收敛到这里（未混淆）。 */
+    private static final String CLS_NS_LIVE_EC_IMPL =
+            "com.dragon.read.component.biz.impl.NsLiveECImpl";
+
+    /** 直播广告实现：信息流直播卡片、预拉流都从这里走。 */
+    private static final String CLS_LIVE_AD_IMPL =
+            "com.dragon.read.ad.tomato.common.impl.LiveAdImpl";
+
+    /** 首页/商城/搜索里的直播卡片 Holder。 */
+    private static final String[] LIVE_FEED_HOLDERS = {
+            "com.dragon.read.component.biz.impl.ui.bookmall.LiveRoomListHolder",
+            "com.dragon.read.component.biz.impl.ui.bookmall.LiveAvatarListHolder",
+            "com.dragon.read.component.biz.impl.ui.bookmall.BookEcomLiveAreaCardHolder",
+            "com.dragon.read.component.biz.impl.ui.bookmall.BooksLiveHolder",
+            "com.dragon.read.component.biz.impl.ui.bookmall.EComLiveHolder",
+            "com.dragon.read.component.biz.impl.ui.bookmall.EComLiveHolderV2",
+            "com.dragon.read.component.biz.impl.ui.bookmall.EComSearchLiveHolder"
+    };
+
+    /** 章末「更多」里的直播卡片（直接是一个 View，不是 ViewHolder）。 */
+    private static final String[] LIVE_CARD_VIEWS = {
+            "com.dragon.read.ad.chapterend.morecardview.ChapterEndLiveCardItemView"
+    };
+
+    private static int sLiveLogCount = 0;
+
+    private static void liveLog(String msg) {
+        synchronized (HookMain.class) {
+            if (sLiveLogCount > 40) {
+                return;
+            }
+            sLiveLogCount++;
+        }
+        plog(TAG + "[直播] " + msg);
+    }
+
+    /**
+     * 红果短剧：直播整体屏蔽。
+     *
+     * <p>四条链路一起断，缺一条就会「点得进去」：
+     * <ol>
+     *   <li>页面：{@code LiveLiteActivity} 的 onCreate/onStart/onResume 直接 finish（兜底）；</li>
+     *   <li>入口：{@code LiveLiteActivity$a} 的两个静态启动方法置空；</li>
+     *   <li>中枢：{@code NsLiveECImpl} 的 handleSchema / handleRoomId / enterLiveRoom
+     *       / interceptHandleLiveSchema，在页面创建之前就断链；</li>
+     *   <li>广告与卡片：{@code LiveAdImpl} 不预拉流、点不动，两个直播卡 Holder 一创建就隐藏。</li>
+     * </ol>
+     */
+    private static int hookHongguoLive(ClassLoader cl) {
+        int n = 0;
+        n += hookLivePage(cl);
+        n += hookLiveEntry(cl);
+        n += hookLiveCenter(cl);
+        n += hookLiveAd(cl);
+        n += hookLiveFeedHolders(cl);
+        n += hookLiveCardViews(cl);
+        liveLog("直播 hook 组数=" + n);
+        return n;
+    }
+
+    /** 兜底：直播页一出现就结束，避免插件/版本变化绕过其它入口拦截。 */
+    private static int hookLivePage(ClassLoader cl) {
+        Class<?> page;
+        try {
+            page = XposedHelpers.findClass(CLS_LIVE_LITE_ACTIVITY, cl);
+        } catch (Throwable t) {
+            return 0;
+        }
+        XC_MethodHook kill = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    Activity activity = (Activity) param.thisObject;
+                    if (!activity.isFinishing()) {
+                        liveLog("结束直播页: " + activity.getClass().getName());
+                        activity.finish();
+                    }
+                } catch (Throwable ignored) {
+                    // 页面已经销毁
+                }
+            }
+        };
+        int n = 0;
+        try {
+            XposedHelpers.findAndHookMethod(page, "onCreate", Bundle.class, kill);
+            n++;
+        } catch (Throwable ignored) {
+            // 该方法不存在
+        }
+        for (String method : new String[]{"onStart", "onResume"}) {
+            try {
+                XposedHelpers.findAndHookMethod(page, method, kill);
+                n++;
+            } catch (Throwable ignored) {
+                // 该方法不存在
+            }
+        }
+        return n > 0 ? 1 : 0;
+    }
+
+    /** 直播页的两个静态启动入口，是「点卡片/点入口」最直接的落点。 */
+    private static int hookLiveEntry(ClassLoader cl) {
+        Class<?> entry;
+        try {
+            entry = XposedHelpers.findClass(CLS_LIVE_LITE_ENTRY, cl);
+        } catch (Throwable t) {
+            return 0;
+        }
+        int n = 0;
+        if (hookByName(entry, "a", 3, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                liveLog("拦下直播间启动 LiveLiteActivity$a.a");
+                param.setResult(null);
+            }
+        }, "直播入口 a")) {
+            n++;
+        }
+        if (hookByName(entry, "b", 2, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                liveLog("拦下直播 schema 启动 LiveLiteActivity$a.b");
+                param.setResult(false);
+            }
+        }, "直播入口 b")) {
+            n++;
+        }
+        return n > 0 ? 1 : 0;
+    }
+
+    /** 中枢类：schema / roomId / 直接进场 都在页面创建前返回，调用方拿不到可用的跳转结果。 */
+    private static int hookLiveCenter(ClassLoader cl) {
+        Class<?> center;
+        try {
+            center = XposedHelpers.findClass(CLS_NS_LIVE_EC_IMPL, cl);
+        } catch (Throwable t) {
+            return 0;
+        }
+        int n = 0;
+        XC_MethodHook reject = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                liveLog("拦下直播入口: " + param.method.getName());
+                param.setResult(false);
+            }
+        };
+        XC_MethodHook swallow = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                liveLog("吞掉直播调用: " + param.method.getName());
+                param.setResult(null);
+            }
+        };
+        if (hookByName(center, "handleSchema", 2, reject, "handleSchema")) {
+            n++;
+        }
+        if (hookByName(center, "handleRoomId", 3, reject, "handleRoomId")) {
+            n++;
+        }
+        if (hookByName(center, "interceptHandleLiveSchema", 3, swallow, "interceptHandleLiveSchema")) {
+            n++;
+        }
+        if (hookByName(center, "enterLiveRoom", 3, swallow, "enterLiveRoom")) {
+            n++;
+        }
+        return n > 0 ? 1 : 0;
+    }
+
+    /** 直播广告：信息流里的直播推广不再预拉流，点击也不进场。 */
+    private static int hookLiveAd(ClassLoader cl) {
+        Class<?> ad;
+        try {
+            ad = XposedHelpers.findClass(CLS_LIVE_AD_IMPL, cl);
+        } catch (Throwable t) {
+            return 0;
+        }
+        int n = 0;
+        if (hookByName(ad, "openNonAdLive", 4, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                liveLog("拦下直播广告 openNonAdLive");
+                param.setResult(false);
+            }
+        }, "openNonAdLive")) {
+            n++;
+        }
+        if (hookByName(ad, "enterLiveRoom", 2, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                liveLog("拦下直播广告 enterLiveRoom");
+                param.setResult(null);
+            }
+        }, "LiveAdImpl.enterLiveRoom")) {
+            n++;
+        }
+        if (hookByName(ad, "enablePrePullStream", 0, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                param.setResult(false);
+            }
+        }, "enablePrePullStream")) {
+            n++;
+        }
+        return n > 0 ? 1 : 0;
+    }
+
+    /** 直播卡片：ViewHolder 一创建就把 itemView 藏掉，首页/商城不再出现直播预览。 */
+    private static int hookLiveFeedHolders(ClassLoader cl) {
+        int n = 0;
+        for (String name : LIVE_FEED_HOLDERS) {
+            Class<?> holder;
+            try {
+                holder = XposedHelpers.findClass(name, cl);
+            } catch (Throwable ignored) {
+                continue;
+            }
+            XC_MethodHook hide = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    hideLiveHolder(param.thisObject);
+                }
+            };
+            for (Constructor<?> ctor : holder.getDeclaredConstructors()) {
+                if (hookMemberCompat(ctor, hide, "直播卡片构造")) {
+                    n++;
+                }
+            }
+            // 复用时再压一次，避免 adapter 重新 bind 时把可见性改回来
+            try {
+                XposedHelpers.findAndHookMethod(holder, "onBind", Object.class, int.class, hide);
+                n++;
+            } catch (Throwable ignored) {
+                // 该版本没有 onBind 覆写
+            }
+        }
+        return n > 0 ? 1 : 0;
+    }
+
+    /** 章末直播卡：直接构造 View 的入口，构造完就隐藏。 */
+    private static int hookLiveCardViews(ClassLoader cl) {
+        int n = 0;
+        for (String name : LIVE_CARD_VIEWS) {
+            Class<?> clazz;
+            try {
+                clazz = XposedHelpers.findClass(name, cl);
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Constructor<?> ctor : clazz.getDeclaredConstructors()) {
+                if (hookMemberCompat(ctor, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (param.thisObject instanceof View) {
+                            View view = (View) param.thisObject;
+                            view.setVisibility(View.GONE);
+                            ViewGroup.LayoutParams lp = view.getLayoutParams();
+                            if (lp != null) {
+                                lp.height = 0;
+                                view.setLayoutParams(lp);
+                            }
+                            liveLog("隐藏章末直播卡: " + view.getClass().getName());
+                        }
+                    }
+                }, "章末直播卡构造")) {
+                    n++;
+                }
+            }
+        }
+        return n > 0 ? 1 : 0;
+    }
+
+    /** 把直播 Holder 的 itemView 藏掉并压成 0 高，列表里不留空白占位。 */
+    private static void hideLiveHolder(Object holder) {
+        try {
+            Object itemView = XposedHelpers.getObjectField(holder, "itemView");
+            if (!(itemView instanceof View)) {
+                return;
+            }
+            View view = (View) itemView;
+            view.setVisibility(View.GONE);
+            ViewGroup.LayoutParams lp = view.getLayoutParams();
+            if (lp != null && lp.height != 0) {
+                lp.height = 0;
+                view.setLayoutParams(lp);
+            }
+            liveLog("隐藏直播卡片: " + view.getClass().getName());
+        } catch (Throwable ignored) {
+            // itemView 还没初始化
+        }
+    }
+
+    /** 按「方法名 + 参数个数」找方法再挂，避开混淆过的参数类型。 */
+    private static boolean hookByName(Class<?> clazz, String name, int paramCount,
+                                      XC_MethodHook callback, String label) {
+        boolean hooked = false;
+        for (Method m : clazz.getDeclaredMethods()) {
+            if (!m.getName().equals(name) || m.getParameterTypes().length != paramCount) {
+                continue;
+            }
+            if (hookMemberCompat(m, callback, label)) {
+                hooked = true;
+            }
+        }
+        return hooked;
     }
 
     /* ==================== 酷安：广告移除 ==================== */
