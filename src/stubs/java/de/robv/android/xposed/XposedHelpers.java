@@ -33,4 +33,8 @@ public final class XposedHelpers {
     public static boolean getBooleanField(Object obj, String fieldName) {
         return false;
     }
+
+    public static Object callMethod(Object obj, String methodName, Object... args) {
+        return null;
+    }
 }

@@ -91,11 +91,13 @@ public class HookMain implements IXposedHookLoadPackage {
     private static final String PKG_FANQIE = "com.dragon.read";
     private static final String PKG_HONGGUO = "com.phoenix.read";
     private static final String PKG_COOLAPK = "com.coolapk.market";
+    private static final String PKG_CAINIAO = "com.cainiao.wireless";
 
     private static final String[] TARGET_PACKAGES = {
             PKG_FANQIE,
             PKG_HONGGUO,
-            PKG_COOLAPK
+            PKG_COOLAPK,
+            PKG_CAINIAO
     };
 
     /**
@@ -195,6 +197,14 @@ public class HookMain implements IXposedHookLoadPackage {
     /** 记录 item 原始高度，用于隐藏后压成 0 再在下次绑定时还原。 */
     private static final int TAG_ORIG_H = 0x76697069;
 
+    /**
+     * 「这条 item 是本模块藏起来的」标记。
+     *
+     * <p>绑定前复位必须只还原自己藏过的视图：菜鸟的列表里有大量本来就该 GONE 的
+     * 子项（分隔条、占位、空态），无条件置 VISIBLE 会把它们翻出来。
+     */
+    private static final int TAG_AD_HIDDEN = 0x7669706a;
+
     private static volatile boolean sAdapterHooked = false;
 
     @Override
@@ -220,7 +230,14 @@ public class HookMain implements IXposedHookLoadPackage {
         }
 
         if (PKG_COOLAPK.equals(pkg)) {
+            sCoolapkMode = true;
             hooked += hookCoolapkAds();
+            plog(TAG + pkg + " 已加载，广告相关 hook 数=" + hooked);
+            return;
+        }
+
+        if (PKG_CAINIAO.equals(pkg)) {
+            hooked += hookCainiaoAds(cl);
             plog(TAG + pkg + " 已加载，广告相关 hook 数=" + hooked);
             return;
         }
@@ -908,6 +925,9 @@ public class HookMain implements IXposedHookLoadPackage {
                         return;
                     }
                     Activity activity = (Activity) param.thisObject;
+                    if (!sCoolapkMode) {
+                        return;
+                    }
                     try {
                         if (!sSplashIdResolved) {
                             int id = activity.getResources()
@@ -949,13 +969,16 @@ public class HookMain implements IXposedHookLoadPackage {
                         return;
                     }
                     Activity activity = (Activity) param.thisObject;
-                    scheduleSplashDiag(activity);
+                    if (sCoolapkMode) {
+                        scheduleSplashDiag(activity);
+                    }
                     if (isAdActivity(activity)) {
                         killAdActivity(activity, false);
                     }
                 }
             });
-            // 广告容器可能被 App 重新置为可见，这里盯住 setVisibility
+            // 广告容器可能被 App 重新置为可见，这里盯住 setVisibility（只对酷安的内嵌开屏有意义）
+            if (sCoolapkMode) {
             XposedHelpers.findAndHookMethod(View.class, "setVisibility", int.class, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
@@ -975,6 +998,7 @@ public class HookMain implements IXposedHookLoadPackage {
                     plog(TAG + "已隐藏开屏广告容器");
                 }
             });
+            }
             return true;
         } catch (Throwable t) {
             plog(TAG + "广告页 hook 失败: " + t);
@@ -985,6 +1009,11 @@ public class HookMain implements IXposedHookLoadPackage {
     /** 是否开屏/插屏广告页；用包名前缀覆盖后续版本新增的开屏 Activity。 */
     private static boolean isAdActivity(Activity activity) {
         String name = activity.getClass().getName();
+        for (String ad : CAINIAO_AD_ACTIVITIES) {
+            if (ad.equals(name)) {
+                return true;
+            }
+        }
         return CLS_SPLASH_AD_ACTIVITY.equals(name)
                 || CLS_INTERSTITIAL_AD_ACTIVITY.equals(name)
                 || name.startsWith("com.coolapk.market.view.splash.");
@@ -1740,6 +1769,7 @@ public class HookMain implements IXposedHookLoadPackage {
                 return true;
             }
             item.setVisibility(View.GONE);
+            item.setTag(TAG_AD_HIDDEN, Boolean.TRUE);
             // 只设 GONE 时，GridView / 部分列表仍会为该 item 保留原本的高度，
             // 表现为去掉了广告却留下大片空白。这里同时把高度压成 0，
             // 下次绑定时由 bindViewHolder 的 before 钩子还原（见 bind 钩子里的 TAG_ORIG_H）。
@@ -1900,8 +1930,13 @@ public class HookMain implements IXposedHookLoadPackage {
                                 }
                                 view.setTag(TAG_ORIG_H, null);
                             }
-                            if (view.getVisibility() != View.VISIBLE) {
-                                view.setVisibility(View.VISIBLE);
+                            // 只还原「本模块藏起来」的 item：列表里本来就该 GONE 的子项
+                            // 被无条件置 VISIBLE 会变成不该出现的内容
+                            if (view.getTag(TAG_AD_HIDDEN) != null) {
+                                view.setTag(TAG_AD_HIDDEN, null);
+                                if (view.getVisibility() != View.VISIBLE) {
+                                    view.setVisibility(View.VISIBLE);
+                                }
                             }
                         } catch (Throwable ignored) {
                             // 单个 holder 复位失败不影响绑定
@@ -2044,6 +2079,326 @@ public class HookMain implements IXposedHookLoadPackage {
 
         return n;
     }
+
+    /* ==================== 菜鸟 ==================== */
+
+    /**
+     * 开屏广告的总闸。
+     *
+     * <p>{@code requestMamaAndRtbSplash(boolean)} 被 {@code WelcomeActivity} 用来决定
+     * 「这次启动要不要拉开屏广告」：返回 true 才会依次去请求 RTB / 阿里妈妈 / 穿山甲竞价，
+     * 返回 false 就是「本次不展示广告」，调用方直接跳 {@code guoguo://go/home_page}。
+     * 也就是说这一处让掉，三家 SDK 的请求根本不会发出去，而不是拉回来再藏起来——
+     * 既没有广告，也没有白屏等待（它的超时是 1s 起）。
+     */
+    private static final String CLS_CAINIAO_WELCOME =
+            "com.cainiao.wireless.homepage.view.activity.WelcomeActivity";
+
+    /** 广告专用 Activity：进去除了看广告没有别的功能，直接结束。 */
+    private static final String[] CAINIAO_AD_ACTIVITIES = {
+            "com.cainiao.wireless.homepage.view.activity.AdsActivity",
+            "com.cainiao.wireless.homepage.splash.preview.SplashAdsPreviewDownloadActivity"
+    };
+
+    /**
+     * 信息流适配器：首页「为你推荐」用 RecommendAdapter，详情页底部推荐用 UGCRecommendAdapter。
+     * 两者共用同一套数据结构和同一个数据入口 {@code setDataChange}，只是类不同。
+     */
+    private static final String[] CAINIAO_FEED_ADAPTERS = {
+            "com.cainiao.wireless.recommend.RecommendAdapter",
+            "com.cainiao.wireless.footer.adapter.sub.UGCRecommendAdapter"
+    };
+
+    /**
+     * 三方广告 SDK 渲染位的 templateCode。
+     *
+     * <p>菜鸟的推荐流是「自家商品位 + 三方广告位」混排：商品位不带 templateCode（缺省时
+     * 代码自己补一个 {@code fly_ad_goods}），三方 SDK 位则明确带这几个值。所以按这个集合
+     * 判定既不会误伤商品卡片，也不会漏掉穿山甲/优量汇插进来的广告卡。
+     */
+    private static final String[] CAINIAO_SDK_AD_TEMPLATES = {
+            "feeds_sdk_server_bidding_ad",
+            "fly_ad_third_party_live",
+            "fly_ad_third_party_picture",
+            "fly_ad_third_party_video",
+            "fly_ad_third_party_ylh_picture",
+            "fly_ad_third_party_ylh_video"
+    };
+
+    /** 站内广告位（adx）的投放来源码：21 = 优量汇，22 = 穿山甲；商品位没有这个字段。 */
+    private static final String[] CAINIAO_SDK_AD_SOURCES = {"21", "22"};
+
+    /** 当前进程是不是酷安：开屏容器 id、诊断这些只对酷安有意义。 */
+    private static volatile boolean sCoolapkMode = false;
+
+    private static int hookCainiaoAds(ClassLoader cl) {
+        int n = 0;
+        n += b(hookCainiaoSplash(cl));
+        n += b(hookAdActivities());
+        n += b(hookCainiaoFeedAds(cl));
+        n += b(hookCainiaoFloatAds(cl));
+        // 角标兜底：自售广告位、SDK 自己画的「广告」角标都靠这一层收尾
+        n += b(hookAdLabelHiding());
+        return n;
+    }
+
+    /** 开屏：让「要不要拉开屏广告」永远回答「不拉」。 */
+    private static boolean hookCainiaoSplash(ClassLoader cl) {
+        Class<?> welcome = findFirstClass(cl, new String[]{CLS_CAINIAO_WELCOME});
+        if (welcome == null) {
+            plog(TAG + "未找到菜鸟 WelcomeActivity，跳过开屏广告拦截");
+            return false;
+        }
+        boolean ok = hook(welcome, "requestMamaAndRtbSplash", Boolean.FALSE, boolean.class);
+        plog(TAG + "菜鸟开屏广告拦截" + (ok ? "已挂载" : "挂载失败"));
+        return ok;
+    }
+
+    /**
+     * 信息流广告：列表绑定阶段按数据判定，命中就把整条 item 隐藏。
+     *
+     * <p>判定放在 {@code onBindViewHolder} 之后而不是数据入口 {@code setDataChange}：
+     * 适配器内部还维护着一份与 {@code dataSource} 同步的下标表，从列表里删元素会让两边
+     * 下标错位（删除、翻页定位都会跟着错）。隐藏视图则不动任何数据结构，
+     * 复用时由 {@link #hookAdapterClass} 的绑定前钩子还原。
+     */
+    private static boolean hookCainiaoFeedAds(ClassLoader cl) {
+        boolean any = false;
+
+        // 所有 RecyclerView 子类必经的绑定入口，负责「复用前复位」
+        Class<?> rvAdapter = findFirstClass(cl, new String[]{
+                "android.support.v7.widget.RecyclerView$Adapter",
+                "androidx.recyclerview.widget.RecyclerView$Adapter"
+        });
+        if (rvAdapter != null) {
+            hookAdapterClass(rvAdapter);
+            any = true;
+        }
+
+        for (String name : CAINIAO_FEED_ADAPTERS) {
+            Class<?> adapter = findFirstClass(cl, new String[]{name});
+            if (adapter == null) {
+                continue;
+            }
+            any |= hookCainiaoFeedAdapter(adapter);
+        }
+        return any;
+    }
+
+    /** 给单个信息流适配器挂「绑定时判广告 + 隐藏 item」。 */
+    private static boolean hookCainiaoFeedAdapter(Class<?> adapter) {
+        Method target = null;
+        for (Method m : adapter.getDeclaredMethods()) {
+            if (!"onBindViewHolder".equals(m.getName())) {
+                continue;
+            }
+            Class<?>[] types = m.getParameterTypes();
+            if (types.length == 2 && types[1] == int.class) {
+                target = m;
+                break;
+            }
+        }
+        if (target == null) {
+            return false;
+        }
+        final boolean[] installed = {false};
+        try {
+            installed[0] = hookMemberCompat(target, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object holder = param.args[0];
+                        if (holder != null && param.args[1] instanceof Integer) {
+                            int position = (Integer) param.args[1];
+                            Object item = XposedHelpers.callMethod(
+                                    param.thisObject, "getItemContent", position);
+                            if (!isCainiaoAdItem(item)) {
+                                return;
+                            }
+                            if (hideFeedItem(holder)) {
+                                plog(TAG + "菜鸟信息流广告已隐藏: position=" + position);
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                        // 单条判定失败不影响绑定
+                    }
+                }
+            }, "菜鸟信息流绑定");
+        } catch (Throwable t) {
+            plog(TAG + "菜鸟信息流 hook 失败 " + adapter.getName() + ": " + t);
+        }
+        return installed[0];
+    }
+
+    /**
+     * 这条信息流数据是不是广告。
+     *
+     * <p>只认三方 SDK 的两种稳定特征：templateCode 命中 SDK 模板位，或者 adItemDetail
+     * 里带 SDK 投放来源（adSource 21/22）／三方 DSP 名。商品位两个都不带。
+     */
+    private static boolean isCainiaoAdItem(Object item) {
+        if (item == null) {
+            return false;
+        }
+        try {
+            Object template = XposedHelpers.callMethod(item, "getString", "templateCode");
+            if (template instanceof String) {
+                for (String t : CAINIAO_SDK_AD_TEMPLATES) {
+                    if (t.equals(template)) {
+                        return true;
+                    }
+                }
+            }
+            Object detail = XposedHelpers.callMethod(item, "getJSONObject", "adItemDetail");
+            if (detail != null) {
+                Object source = XposedHelpers.callMethod(detail, "getString", "adSource");
+                if (source instanceof String) {
+                    for (String s : CAINIAO_SDK_AD_SOURCES) {
+                        if (s.equals(source)) {
+                            return true;
+                        }
+                    }
+                }
+                if (XposedHelpers.callMethod(detail, "getString", "dsp_name") != null) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+            // 数据结构变了就当作非广告，交给角标兜底
+        }
+        return false;
+    }
+
+    /** 把 holder 的 item 根视图藏掉，并把高度压成 0（复用前由绑定钩子还原）。 */
+    private static boolean hideFeedItem(Object holder) {
+        try {
+            Object itemView = XposedHelpers.getObjectField(holder, "itemView");
+            if (!(itemView instanceof View)) {
+                return false;
+            }
+            View view = (View) itemView;
+            view.setTag(TAG_ITEM_ROOT, view);
+            ViewGroup.LayoutParams lp = view.getLayoutParams();
+            if (lp != null) {
+                if (view.getTag(TAG_ORIG_H) == null) {
+                    view.setTag(TAG_ORIG_H, lp.height);
+                }
+                lp.height = 0;
+                view.setLayoutParams(lp);
+            }
+            view.setVisibility(View.GONE);
+            view.setTag(TAG_AD_HIDDEN, Boolean.TRUE);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * 广告红包悬浮球（「看广告领红包」那个球）。
+     *
+     * <p>它是 {@code AdRedPackFloatingBallView} 把 {@code cn_ad_rp_floating_ball_layout}
+     * inflate 进一个自带容器、再把整个容器 addView 到 WindowManager 的。容器本身是个普通
+     * FrameLayout，按类名拦不到，所以分两步：
+     * <ol>
+     *   <li>inflate 命中这个布局名时，给根视图打标记并藏掉——布局名是唯一稳定特征；</li>
+     *   <li>贴窗口时检查容器里有没有带标记的子视图，有就不 addView，窗口根本不创建，
+     *       不会留下「看不见但能挡住触摸」的空窗。</li>
+     * </ol>
+     */
+    private static final int TAG_AD_FLOAT = 0x7669706b;
+
+    /** 悬浮球布局名（资源 id 每次编译都会变，名字不变）。 */
+    private static final String CAINIAO_FLOAT_LAYOUT = "cn_ad_rp_floating_ball";
+
+    private static final Map<Integer, Boolean> FLOAT_LAYOUT_CACHE = new HashMap<>();
+
+    private static boolean hookCainiaoFloatAds(ClassLoader cl) {
+        Class<?> inflater = findFirstClass(cl, new String[]{"android.view.LayoutInflater"});
+        Class<?> wmImpl = findFirstClass(cl, new String[]{"android.view.WindowManagerImpl"});
+        if (inflater == null || wmImpl == null) {
+            return false;
+        }
+        boolean ok = false;
+        try {
+            XposedHelpers.findAndHookMethod(inflater, "inflate",
+                    int.class, ViewGroup.class, boolean.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            Object result = param.getResult();
+                            if (!(result instanceof View) || !(param.args[0] instanceof Integer)) {
+                                return;
+                            }
+                            View view = (View) result;
+                            if (!isCainiaoFloatLayout(view.getContext(), (Integer) param.args[0])) {
+                                return;
+                            }
+                            view.setTag(TAG_AD_FLOAT, Boolean.TRUE);
+                            view.setVisibility(View.GONE);
+                            plog(TAG + "已隐藏广告红包悬浮球");
+                        }
+                    });
+            ok = true;
+        } catch (Throwable t) {
+            plog(TAG + "悬浮球 inflate 拦截失败: " + t);
+        }
+        try {
+            XposedHelpers.findAndHookMethod(wmImpl, "addView",
+                    View.class, ViewGroup.LayoutParams.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (containsAdFloat(param.args[0])) {
+                                param.setResult(null);
+                                plog(TAG + "已拦截广告悬浮窗");
+                            }
+                        }
+                    });
+            ok = true;
+        } catch (Throwable t) {
+            plog(TAG + "悬浮窗拦截失败: " + t);
+        }
+        return ok;
+    }
+
+    /** 布局名判定，按资源 id 缓存——inflate 是每帧都有可能走的热路径，不能每次都查名字。 */
+    private static boolean isCainiaoFloatLayout(Context context, int resId) {
+        synchronized (FLOAT_LAYOUT_CACHE) {
+            Boolean cached = FLOAT_LAYOUT_CACHE.get(resId);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        boolean hit = false;
+        try {
+            if (context != null) {
+                String name = context.getResources().getResourceEntryName(resId);
+                hit = name != null && name.startsWith(CAINIAO_FLOAT_LAYOUT);
+            }
+        } catch (Throwable ignored) {
+            // 非本包资源、或 id 已失效
+        }
+        synchronized (FLOAT_LAYOUT_CACHE) {
+            FLOAT_LAYOUT_CACHE.put(resId, hit);
+        }
+        return hit;
+    }
+
+    /** 容器里（只扫一层）有没有被标记的广告悬浮球。 */
+    private static boolean containsAdFloat(Object view) {
+        if (!(view instanceof ViewGroup)) {
+            return false;
+        }
+        ViewGroup group = (ViewGroup) view;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child != null && child.getTag(TAG_AD_FLOAT) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /* ==================== 通用工具 ==================== */
 
     /**
      * 用固定返回值替换方法体。

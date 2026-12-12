@@ -1,12 +1,12 @@
 # viphook
 
-一个约 30 KB 的 Xposed 模块：让**番茄小说**与**红果短剧**在本地表现为「已开通 VIP、全场景无广告、付费内容可读」（红果另含**直播整体屏蔽**），并给**酷安**做广告净化与界面精简。它不修改、不重打包、不重签名目标 App，只在运行时改写 App 自己的判断方法或数据列表。
+一个约 35 KB 的 Xposed 模块：让**番茄小说**与**红果短剧**在本地表现为「已开通 VIP、全场景无广告、付费内容可读」（红果另含**直播整体屏蔽**），并给**酷安**做广告净化与界面精简、给**菜鸟**做开屏与信息流广告屏蔽。它不修改、不重打包、不重签名目标 App，只在运行时改写 App 自己的判断方法或数据列表。
 
 | 项 | 值 |
 |---|---|
 | 包名 | `com.vip.hook`（模块自身） |
-| 作用目标 | `com.dragon.read`（番茄小说）、`com.phoenix.read`（红果短剧）、`com.coolapk.market`（酷安） |
-| 产物 | `viphook.apk`，md5 `7f7aece688f4e91011f247de362f672c` |
+| 作用目标 | `com.dragon.read`（番茄小说）、`com.phoenix.read`（红果短剧）、`com.coolapk.market`（酷安）、`com.cainiao.wireless`（菜鸟） |
+| 产物 | `viphook.apk`（见「构建」一节的 md5 校验） |
 | 运行环境 | 已 Root + LSPosed / EdXposed，Xposed API ≥ 54 |
 
 ## 项目做什么
@@ -135,8 +135,8 @@ XposedBridge.log("[viphook] " + pkg + " 已加载，生效 hook 数=" + n);
 校验产物：
 
 ```bash
-md5sum viphook.apk                          # f8006f04f18062615f645de89e12ef2e
-unzip -p viphook.apk classes.dex | md5sum   # bebbaede5565825580dd8d46009a64cf
+md5sum viphook.apk                          # 6a8729fb57f4b8ea728fead28e60730a（3.5）
+unzip -p viphook.apk classes.dex | md5sum   # 12cb09a37d898b899df433c20637d1aa
 unzip -l viphook.apk                        # manifest + resources.arsc + classes.dex + assets + 签名
 ```
 
@@ -146,12 +146,13 @@ unzip -l viphook.apk                        # manifest + resources.arsc + classe
 
 1. 设备已 Root 并安装 LSPosed。
 2. `adb install viphook.apk`。
-3. LSPosed 中启用模块，作用域把**番茄小说、红果短剧、酷安都勾上**（模块自己按包名分流）。
+3. LSPosed 中启用模块，作用域把**番茄小说、红果短剧、酷安、菜鸟都勾上**（模块自己按包名分流）。
 4. 强制停止目标 App 再打开（模块在进程启动时加载，热重启无效）。
 5. 看 LSPosed 日志，应出现：
 
 ```
 [viphook] com.dragon.read 已加载，生效 hook 数=16
+[viphook] com.cainiao.wireless 已加载，广告相关 hook 数=5
 ```
 
 数字即成功挂上的条数。若为 0 或提示「未找到 PrivilegeManager」，说明该版本的类路径或方法签名变了。
@@ -182,7 +183,8 @@ $BT/dexdump classesN.dex | awk -v RS="Class #" \
 | 移除底部「商城」tab | 红果短剧 | 同一套逻辑；红果的落库类是 `com.dragon.read.pages.main.b5`（同名 `m5` 只是 lambda），剔除 `ShopMall` |
 | 直播屏蔽 | 红果短剧 | 页面 `LiveLiteActivity` 直接 finish；入口 `LiveLiteActivity$a.a/b` 置空；中枢 `NsLiveECImpl` 的 `handleSchema` / `handleRoomId` / `enterLiveRoom` / `interceptHandleLiveSchema` 在页面创建前断链；`LiveAdImpl` 不预拉流、点不动；7 个直播 Holder + 章末直播卡一创建就隐藏 |
 | 酷安去广告 | 酷安 | 见下节 |
-| 作用域预置 | 三个 App | `res/values/arrays.xml` 的 `xposedscope`：`com.dragon.read` / `com.phoenix.read` / `com.coolapk.market` |
+| 菜鸟去广告 | 菜鸟 | 见 [`菜鸟：开屏与信息流广告`](#菜鸟开屏与信息流广告) |
+| 作用域预置 | 四个 App | `res/values/arrays.xml` 的 `xposedscope`：`com.dragon.read` / `com.phoenix.read` / `com.coolapk.market` / `com.cainiao.wireless` |
 
 tab 的移除点选在配置落库那一层；但 `<clinit>` 里还写死了一份默认 tab 表（`m5.e` / `b5.e`），
 服务端配置未下发时 `MainFragmentActivity` 读的就是这份，所以在 `q()` 之后还要清一次静态表。
@@ -253,6 +255,56 @@ schema、我的页入口）最后都收敛到 `LiveLiteActivity` 的两个静态
 用于后续把信息流广告也换成数据层过滤。
 
 要彻底定位信息流广告的数据来源，需要在已 root 的设备上 dump 解密后的 dex（如 frida-dexdump）后再分析。
+
+### 菜鸟：开屏与信息流广告
+
+菜鸟 8.11.1207 没有加固壳，但是 R8 重打包过的（13 个 dex、7.8 万个类，全是 `aed`/`defpackage.*`
+这种短名），又套了一层阿里自家的 `IpChange` 热修：**每个方法体里都有一段
+`ipc$dispatch(...)` 的转发**。这不影响 hook（我们挂的是 ArtMethod 本体），但读代码时要
+跳过这段样板，真正的分支都在它后面。
+
+广告体系分三层，各自打各自的点：
+
+| 层 | 目标 | 做法 |
+|---|---|---|
+| 开屏 | `homepage.view.activity.WelcomeActivity#requestMamaAndRtbSplash(boolean)` | 恒返回 `false` |
+| 信息流 | `recommend.RecommendAdapter`（首页「为你推荐」）、`footer.adapter.sub.UGCRecommendAdapter`（详情页底部推荐） | 绑定阶段按数据判定，命中就 GONE + 高度压 0 |
+| 悬浮 | `ads.view.float_view.red_package.AdRedPackFloatingBall*`（「看广告领红包」球） | 布局 inflate 时打标记并隐藏，贴窗口时拒绝 `addView` |
+| 兜底 | `AdsActivity`、`SplashAdsPreviewDownloadActivity`、广告角标 | 广告页 onCreate 前 finish；小字号「广告/推广/赞助」命中即隐藏所在 item |
+
+**开屏为什么选这个方法。** `requestMamaAndRtbSplash` 是 `WelcomeActivity` 里的唯一闸门：
+返回 true 才会依次去请求 RTB、阿里妈妈、穿山甲竞价，返回 false 就是它自己那条「本次不展示
+广告」的分支，调用方直接 `guoguo://go/home_page`。所以让这一处掉头，三家 SDK 的请求**根本
+不会发出去**——比「拉回来再藏」更快，也没有 1s 起的 RTB 超时等待。热启动路径（`isHotLaunch`）
+会由 `onResume` 里自带的 1.5s 兜底 handler 结束欢迎页，和 App 自己命中疲劳度的行为一致。
+
+**信息流为什么不动数据。** 适配器的数据入口是 `setDataChange(code, list, …)`，看起来是
+最正的切入点，但适配器内部还维护着一份与 `dataSource` 平行的下标表，从 `list` 里删元素会让
+两边错位（删除、翻页定位都会跟着错）。所以改成只隐藏视图：不动任何数据结构，复用时由
+`RecyclerView$Adapter#bindViewHolder`（`PUBLIC FINAL`，所有子类必经）在绑定前把上一轮的
+隐藏状态清掉。
+
+判定只认三方 SDK 的两种稳定特征：`templateCode` 命中 `feeds_sdk_server_bidding_ad` /
+`fly_ad_third_party_*`，或 `adItemDetail.adSource` 是 `21`（优量汇）/`22`（穿山甲）、带
+`dsp_name`。**自家商品位两个都不带**——注意 `fly_ad_goods` 这个值不能用来判广告：
+`getItemViewType` 在 `templateCode` 为空时会自己补一个 `fly_ad_goods`，普通商品卡也带这个值。
+
+**悬浮球为什么分两步。** 它把 `cn_ad_rp_floating_ball_layout` inflate 进一个自带的
+FrameLayout，再把**整个容器**（不是球本身）`addView` 到 WindowManager。容器就是个普通
+`FrameLayout`，按类名拦不到；只隐藏球又会留下「看不见但挡住触摸」的空窗（容器窗口还在，
+触摸落在它的范围里就没了）。所以 inflate 命中布局名时给根视图打标记，`addView` 时检查
+容器里有没有带标记的子视图，有就整个不上窗。布局名稳定，资源 id 会变。
+
+悬浮球这条依赖 `android.view.WindowManagerImpl`（隐藏类，不在 `android.jar` 里）。真机若
+报找不到该类，表现是「球看不见但有一小块点不动的区域」，其余功能不受影响。
+
+**没有拦的部分（有意为之）**：
+
+- **激励视频**（任务中心「看广告领裹酱」、许愿免单那类）：用户主动触发，拦了只会变成
+  「点了没反应 / 任务失败」，不算广告骚扰。
+- **Rax/H5 页面里的广告位**：首页金刚区、我的页 banner 这类是动态 bundle 渲染，服务端下发
+  什么就画什么，原生 hook 碰不到；要处理得先 dump 运行时的 JS bundle。
+- **站内自售商品位**：卡片和普通商品长得一样，只有「广告」角标能区分，靠角标兜底那一层收。
 
 ## 限制与风险
 
