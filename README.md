@@ -135,8 +135,8 @@ XposedBridge.log("[viphook] " + pkg + " 已加载，生效 hook 数=" + n);
 校验产物：
 
 ```bash
-md5sum viphook.apk                          # 6a8729fb57f4b8ea728fead28e60730a（3.5）
-unzip -p viphook.apk classes.dex | md5sum   # 12cb09a37d898b899df433c20637d1aa
+md5sum viphook.apk                          # 52c89cf58c9a81a7638252e5acee6432（3.6）
+unzip -p viphook.apk classes.dex | md5sum   # 342f8f37092f84ca011cf305e4a97907
 unzip -l viphook.apk                        # manifest + resources.arsc + classes.dex + assets + 签名
 ```
 
@@ -297,6 +297,25 @@ FrameLayout，再把**整个容器**（不是球本身）`addView` 到 WindowMan
 
 悬浮球这条依赖 `android.view.WindowManagerImpl`（隐藏类，不在 `android.jar` 里）。真机若
 报找不到该类，表现是「球看不见但有一小块点不动的区域」，其余功能不受影响。
+
+**界面精简（按需去掉几块业务模块）**
+
+| 位置 | 目标 | 做法 |
+|---|---|---|
+| 首页 | 金刚区（裹酱 / 万人团 / 欢乐赢红包 / 菜鸟回收 / 更多 那一行） | 这一行是 CubeX(DinamicX) 按服务端数据渲染的，没有可过滤的列表。绑定阶段按图标文案认出它所在的 `DXScrollerLayout`，再把 `DXNativeRecyclerView` → 外壳 → 外层 `DXRootView` 一路收到 CubeX 容器为止 |
+| 首页 | 「大家都在逛」商品流 | 它就是 `CNRecommendView` 这一条 item，绑定时整条收掉 |
+| 底部 tab | 「发现」 | 在 `NavigationSupport.newGetNavigationTabs` 的返回值里摘掉，剩下几个按 weight 自动均分 |
+| 我的页 | 「热门活动」及它下面的所有模块 | 我的页整页是 UC WebView 的 H5，注入脚本从「热门活动」标题起把同级及后续兄弟节点全部藏掉 |
+
+这里有两个必须记住的坑，都是实际踩出来的：
+
+- **只藏图标行会留一块空白**。图标行的视图链是
+  `DXNativeRecyclerView → DXNativeFrameLayout → DXRootView → CubeXLinerLayoutContainer`，
+  后面每一层都还按 DX 自己的节点尺寸占着高度。只把行设 GONE，页面上就留下一块和图标区等高的
+  页面背景色空白。要一路收掉直到 `CubeXLinerLayoutContainer`（不能再往上，那层装着搜索栏和四个大按钮）。
+- **H5 里按祖先高度找「模块」会把整页藏没**。第一版从标题往上找一个高度 >120 的祖先当模块，
+  结果那个祖先是整页容器，我的页直接白屏。现在只从标题往下藏同级/后续兄弟，并加了一条硬约束：
+  单个节点高度超过视口 60% 的一律不动。
 
 **没有拦的部分（有意为之）**：
 

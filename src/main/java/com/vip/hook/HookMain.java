@@ -237,6 +237,7 @@ public class HookMain implements IXposedHookLoadPackage {
         }
 
         if (PKG_CAINIAO.equals(pkg)) {
+            sCainiaoMode = true;
             hooked += hookCainiaoAds(cl);
             plog(TAG + pkg + " 已加载，广告相关 hook 数=" + hooked);
             return;
@@ -1920,6 +1921,10 @@ public class HookMain implements IXposedHookLoadPackage {
                             }
                             View view = (View) itemView;
                             view.setTag(TAG_ITEM_ROOT, view);
+                            if (sCainiaoMode) {
+                                maybeHideCainiaoIconScroller(view, holder);
+                                maybeHideCainiaoFeedView(view);
+                            }
                             // 上一轮被压成 0 高的卡片，复用时要还原原始高度，否则会留下空白行
                             Object original = view.getTag(TAG_ORIG_H);
                             if (original instanceof Integer) {
@@ -2131,12 +2136,16 @@ public class HookMain implements IXposedHookLoadPackage {
     /** 当前进程是不是酷安：开屏容器 id、诊断这些只对酷安有意义。 */
     private static volatile boolean sCoolapkMode = false;
 
+    /** 当前进程是不是菜鸟：诊断日志按 App 分流。 */
+    private static volatile boolean sCainiaoMode = false;
+
     private static int hookCainiaoAds(ClassLoader cl) {
         int n = 0;
         n += b(hookCainiaoSplash(cl));
         n += b(hookAdActivities());
         n += b(hookCainiaoFeedAds(cl));
         n += b(hookCainiaoFloatAds(cl));
+        n += hookCainiaoUiCleanup(cl);
         // 角标兜底：自售广告位、SDK 自己画的「广告」角标都靠这一层收尾
         n += b(hookAdLabelHiding());
         return n;
@@ -2396,6 +2405,312 @@ public class HookMain implements IXposedHookLoadPackage {
             }
         }
         return false;
+    }
+
+    /* ==================== 菜鸟：界面精简 ==================== */
+
+    /** 首页金刚区那一行的图标文案。服务端下发图标，没有稳定 id，只能按文案认这一行。 */
+    private static final String[] CAINIAO_ICON_WORDS = {
+            "裹酱", "万人团", "欢乐赢红包", "菜鸟回收", "更多"
+    };
+
+    /** 首页「大家都在逛」商品流所在 section。 */
+    private static final String CLS_CAINIAO_FEEDS = "com.cainiao.wireless.homepage.v9.CNRecommendSection";
+
+    /** 底部 tab 列表的唯一出口：{@code NavigationView.renderNavigationTabs} 从这里取。 */
+    private static final String CLS_CAINIAO_NAV = "com.cainiao.commonlibrary.navigation.NavigationSupport";
+
+    /** 要摘掉的底部 tab 标题。 */
+    private static final String[] CAINIAO_BANNED_TAB_TITLES = {"发现"};
+
+    /** 对应的 tab key，标题被改时兜底。 */
+    private static final String[] CAINIAO_BANNED_TAB_KEYS = {"hudong", "discover", "find"};
+
+    /** 标记「整个模块是本模块藏起来的」，与列表 item 的隐藏标记分开。 */
+    private static final int TAG_MODULE_HIDDEN = 0x7669706c;
+
+    private static int hookCainiaoUiCleanup(ClassLoader cl) {
+        int n = 0;
+        // 金刚区和商品流都在列表绑定阶段识别（见 maybeHide*）
+        n += b(true);
+        n += b(findFirstClass(cl, new String[]{CLS_CAINIAO_FEEDS}) != null);
+        n += b(hookCainiaoTabRemoval(cl));
+        n += b(hookCainiaoMineWeb(cl));
+        return n;
+    }
+
+    /**
+     * 我的页「热门活动」。
+     *
+     * <p>我的页整页是 UC WebView 里的 H5：常用功能、我的订单、热门活动都在 DOM 里，
+     * 原生视图树只有一层 WebView。切 tab 不触发 Activity 生命周期，所以从 WebView 构造入手，
+     * 页面加载完再注入脚本。
+     *
+     * <p>脚本只做「从标题起藏掉同级兄弟」这一件事，并且有一条硬约束：要藏的总高度超过
+     * 视口 60% 就放弃——上一版按祖先高度找容器，结果把整页容器认成模块，整页都白了。
+     */
+    private static final String JS_CAINIAO_HOT_ACTIVITY =
+            "(function(){if(window.__vipHookHot)return;window.__vipHookHot=1;"
+            + "var runs=0,vh=window.innerHeight||800;"
+            + "var hide=function(){"
+            + "if(++runs>40)return;"
+            + "var els=document.querySelectorAll('div,span,p,h2,h3,section');"
+            + "for(var i=0;i<els.length;i++){var e=els[i];"
+            + "if(e.childElementCount!==0)continue;"
+            + "if((e.textContent||'').trim()!=='热门活动')continue;"
+            + "var n=e;"
+            + "for(var lvl=0;lvl<3&&n;lvl++){"
+            + "var p=n.parentElement;if(!p)break;"
+            + "var kids=Array.prototype.slice.call(p.children);"
+            + "var idx=kids.indexOf(n);"
+            + "if(idx>=0){for(var k=idx;k<kids.length;k++){"
+            + "var r=kids[k].getBoundingClientRect();"
+            + "if(r.height>vh*0.6)continue;"
+            + "kids[k].style.setProperty('display','none','important');}}"
+            + "n=p;}"
+            + "return;}};"
+            + "hide();"
+            + "try{var t=null;"
+            + "new MutationObserver(function(){"
+            + "if(t)return;t=setTimeout(function(){t=null;runs=0;hide();},400);"
+            + "}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}"
+            + "setTimeout(hide,1500);setTimeout(hide,4000);})()";
+
+    private static boolean hookCainiaoMineWeb(ClassLoader cl) {
+        boolean ok = false;
+        for (String name : new String[]{"com.uc.webview.export.WebView", "android.webkit.WebView"}) {
+            Class<?> webView = findFirstClass(cl, new String[]{name});
+            if (webView == null) {
+                continue;
+            }
+            for (Constructor<?> ctor : webView.getDeclaredConstructors()) {
+                ok |= hookMemberCompat(ctor, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        final Object view = param.thisObject;
+                        Handler handler = mainHandler();
+                        for (final long delay : new long[]{1500, 3500, 7000, 12000}) {
+                            handler.postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    evalJavascript(view, JS_CAINIAO_HOT_ACTIVITY);
+                                }
+                            }, delay);
+                        }
+                    }
+                }, "H5 容器构造");
+            }
+        }
+        return ok;
+    }
+
+    /** 反射调 {@code evaluateJavascript}：android.webkit 与 UC 的实现类名不同。 */
+    private static void evalJavascript(Object webView, String script) {
+        for (Method m : webView.getClass().getMethods()) {
+            if (!"evaluateJavascript".equals(m.getName())) {
+                continue;
+            }
+            Class<?>[] types = m.getParameterTypes();
+            if (types.length == 0 || types[0] != String.class) {
+                continue;
+            }
+            try {
+                m.invoke(webView, types.length == 1
+                        ? new Object[]{script}
+                        : new Object[]{script, null});
+                return;
+            } catch (Throwable ignored) {
+                // 这个实现不支持，继续找下一个同名方法
+            }
+        }
+    }
+
+    /**
+     * 金刚区识别：DX 横向滚动容器里的图标文案命中就整行隐藏。
+     *
+     * <p>这一行是 header 里 CubeX（DinamicX）渲染的图标区，服务端下发什么图标就画什么，
+     * 没有可过滤的列表也没有稳定 id，只能靠文案认。命中后向上找到
+     * {@code DXNativeRecyclerView}（DX 的滚动容器就是它）整行藏掉，避免只藏单个图标留一排空白。
+     * 绑定那一刻文案还没写进去，所以延后 350ms 再看。
+     */
+    private static void maybeHideCainiaoIconScroller(final View itemView, Object holder) {
+        if (holder == null || itemView == null) {
+            return;
+        }
+        String holderName = holder.getClass().getName();
+        if (!holderName.contains("DXScrollerLayout") && !holderName.contains("ScrollerAdapter")) {
+            return;
+        }
+        itemView.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!containsCainiaoIconWord(collectAllTexts(itemView))) {
+                    return;
+                }
+                View current = itemView;
+                for (int depth = 0; depth < 5 && current != null; depth++) {
+                    if (current.getClass().getName().contains("DXNativeRecyclerView")) {
+                        // 图标行本身
+                        hideModuleView(current, "首页金刚区");
+                        // 行外壳（DXNativeFrameLayout）和再外面那层 DXRootView 都占着高度，
+                        // 只藏行会留下一块页面背景色的空白，所以一路收到 CubeX 容器为止
+                        View parent = asView(current.getParent());
+                        while (parent != null
+                                && !parent.getClass().getName().contains("CubeXLinerLayoutContainer")) {
+                            hideModuleView(parent, "首页金刚区外层");
+                            parent = asView(parent.getParent());
+                        }
+                        return;
+                    }
+                    current = asView(current.getParent());
+                }
+            }
+        }, 350);
+    }
+
+    private static View asView(android.view.ViewParent parent) {
+        return parent instanceof View ? (View) parent : null;
+    }
+
+    /** 首页商品流那一条 item 就是 CNRecommendView，绑定时整条藏掉。 */
+    private static void maybeHideCainiaoFeedView(View view) {
+        if (view != null && view.getClass().getName().contains("recommend.CNRecommendView")) {
+            hideModuleView(view, "首页商品流");
+        }
+    }
+
+    /** 底部 tab：把「发现」「我的」从列表里摘掉，剩下几个自动均分宽度。 */
+    private static boolean hookCainiaoTabRemoval(ClassLoader cl) {
+        Class<?> nav = findFirstClass(cl, new String[]{CLS_CAINIAO_NAV});
+        Class<?> listener = findFirstClass(cl, new String[]{
+                "com.cainiao.commonlibrary.navigation.listener.TabAdEntityChangeListener"});
+        if (nav == null || listener == null) {
+            plog(TAG + "未找到菜鸟 NavigationSupport，跳过底部 tab 移除");
+            return false;
+        }
+        try {
+            XposedHelpers.findAndHookMethod(nav, "newGetNavigationTabs",
+                    listener, String.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            Object result = param.getResult();
+                            if (!(result instanceof List)) {
+                                return;
+                            }
+                            ArrayList<Object> keep = new ArrayList<>();
+                            int dropped = 0;
+                            for (Object tab : (List<?>) result) {
+                                if (isCainiaoBannedTab(tab)) {
+                                    dropped++;
+                                } else {
+                                    keep.add(tab);
+                                }
+                            }
+                            if (dropped == 0) {
+                                return;
+                            }
+                            param.setResult(keep);
+                            plog(TAG + "已移除底部 tab " + dropped + " 个，剩 " + keep.size() + " 个");
+                        }
+                    });
+            return true;
+        } catch (Throwable t) {
+            plog(TAG + "tab 移除 hook 失败: " + t);
+            return false;
+        }
+    }
+
+    private static boolean isCainiaoBannedTab(Object tab) {
+        if (tab == null) {
+            return false;
+        }
+        try {
+            Object title = XposedHelpers.callMethod(tab, "getTitle");
+            if (title instanceof String) {
+                String text = ((String) title).trim();
+                for (String banned : CAINIAO_BANNED_TAB_TITLES) {
+                    if (banned.equals(text)) {
+                        return true;
+                    }
+                }
+            }
+            Object key = XposedHelpers.callMethod(tab, "getKey");
+            if (key instanceof String) {
+                for (String banned : CAINIAO_BANNED_TAB_KEYS) {
+                    if (banned.equalsIgnoreCase((String) key)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // 结构变了就当没命中
+        }
+        return false;
+    }
+
+    private static boolean containsCainiaoIconWord(String texts) {
+        if (texts == null) {
+            return false;
+        }
+        for (String word : CAINIAO_ICON_WORDS) {
+            if (texts.contains(word)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 把一棵视图子树的文字拼起来，用于识别模块。 */
+    private static String collectAllTexts(View view) {
+        StringBuilder sb = new StringBuilder();
+        appendTexts(view, sb, 0);
+        return sb.toString();
+    }
+
+    private static void appendTexts(View view, StringBuilder sb, int depth) {
+        if (view == null || depth > 3) {
+            return;
+        }
+        if (view instanceof TextView) {
+            CharSequence text = ((TextView) view).getText();
+            if (text != null && text.length() > 0) {
+                sb.append('[').append(text.toString().trim()).append(']');
+                return;
+            }
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                appendTexts(group.getChildAt(i), sb, depth + 1);
+            }
+        }
+    }
+
+    /**
+     * 把一个界面模块整体去掉：GONE + 高度压 0。
+     *
+     * <p>不动数据、不删视图；App 若把视图重置回可见，由调用点的重试兜住。
+     */
+    private static void hideModuleView(View view, String label) {
+        if (view == null) {
+            return;
+        }
+        try {
+            if (view.getVisibility() != View.GONE) {
+                view.setVisibility(View.GONE);
+            }
+            ViewGroup.LayoutParams lp = view.getLayoutParams();
+            if (lp != null && lp.height != 0) {
+                lp.height = 0;
+                view.setLayoutParams(lp);
+            }
+            if (view.getTag(TAG_MODULE_HIDDEN) == null) {
+                view.setTag(TAG_MODULE_HIDDEN, Boolean.TRUE);
+                plog(TAG + "已隐藏模块: " + label);
+            }
+        } catch (Throwable ignored) {
+            // 还没 attach 时改 LayoutParams 会抛，下次重试再来
+        }
     }
 
     /* ==================== 通用工具 ==================== */
